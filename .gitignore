@@ -1,0 +1,8 @@
+/build*/
+/local/
+*.elf
+*.3dsx
+*.cia
+*.dat
+*.exe
+*.rpy
