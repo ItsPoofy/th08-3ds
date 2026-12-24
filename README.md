@@ -2,7 +2,7 @@
 
 <img src="packaging/icon.png" width="48" height="48" alt="Touhou 8 icon" />
 
-Touhou 8 for the 3DS is a port of **Touhou Eiyashou ~ Imperishable Night** for Old and New Nintendo 3DS and 2DS systems. It builds on [Ritosa2333/th08](https://github.com/Ritosa2333/th08).
+Touhou 8 for the 3DS is a port of **Touhou Eiyashou ~ Imperishable Night** for Old and New Nintendo 3DS and 2DS based on [Ritosa2333/th08](https://github.com/Ritosa2333/th08).
 
 ## Features
 
@@ -24,13 +24,18 @@ See [new features and settings](docs/features.md).
 
 ## Installation
 
-1. Run `TH08-Asset-Converter.exe` on Windows. Select the original Japanese TH08 1.00d folder containing `th08.dat` and `thbgm.dat`, then choose a writable output folder.
-2. When the converter says **Assets ready**, copy its `assets` folder to `/3ds/th08/assets/` on the SD card.
-3. Copy `th08.3dsx` to `/3ds/th08/` for the Homebrew Launcher, or install `th08.cia` for the HOME Menu. Audio on hardware requires the homebrew DSP firmware.
+1. Run `TH08-Asset-Converter.exe` on your PC and select the folder containing `th08.dat` and `thbgm.dat`.
+2. Choose a writable output folder and wait for **Assets ready**.
+3. Copy the generated `assets` folder to `/3ds/th08/assets/` on your SD card. You can also transfer files wirelessly with [FTPD](https://github.com/mtheall/ftpd).
+
+Choose how to launch the game.
+
+- **Homebrew Launcher:** Copy `th08.3dsx` to `/3ds/th08/`.
+- **HOME Menu:** Install `th08.cia` with FBI from your SD card.
 
 ## Updates
 
-Open **Option > Check for Updates** and press A to install. If a download stops, check again to resume it.
+Open **Option > Check for Updates** and press A to install the update.
 
 ## Controls
 
@@ -52,7 +57,7 @@ Report problems in [Issues](https://github.com/ItsPoofy/th08-3ds/issues). Includ
 
 ## Building from source
 
-Touhou 8 uses [Prismriver](https://github.com/ItsPoofy/Prismriver) for rendering and [Bunbunmaru](https://github.com/ItsPoofy/Bunbunmaru) for updates.
+Touhou 8 uses [Prismriver](https://github.com/ItsPoofy/Prismriver), a shared engine for future Touhou ports.
 
 See the [build instructions](docs/build.md) for the required artwork, fonts and tools.
 
