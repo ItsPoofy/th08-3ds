@@ -1,0 +1,128 @@
+Press any button|ボタンを押してください
+Start|ゲーム開始
+Extra Start|エキストラ
+Practice Start|練習開始
+Replay|リプレイ
+Score|スコア
+Music Room|音楽室
+Option|オプション
+Gameplay|ゲーム設定
+Controls|操作設定
+Display|画面設定
+Audio|音声設定
+Content|コンテンツ
+Diagnostics|診断
+Back|戻る
+Reset Defaults|初期設定に戻す
+Player|プレイヤー
+SlowMode|スローモード
+PoC|自動回収
+Catch Up|遅延補正
+Toggle Fire|ショット切替
+Toggle Focus|低速切替
+Key Config|キー設定
+Shot|ショット
+Bomb|ボム
+Slow|低速
+Pause|一時停止
+Skip|スキップ
+Reset keys|キー設定を戻す
+Screen Mode|表示形式
+Focus Hitbox|低速時の当たり判定
+Quick Info|簡易情報
+Boss Bar|ボス体力
+Rank Display|ランク
+Top|上画面
+Original|オリジナル
+Modern|新型
+OG|原作
+New|新版
+Sound Effect|効果音
+Allow 200%|音量上限２００％
+Language|言語
+Player Sprites|自機画像
+Japanese|日本語
+English|英語
+Performance|性能計測
+error|エラー
+startup|起動
+lifecycle|動作状態
+scene|シーン
+frame|フレーム
+gpu|描画
+texture|画像
+memory|メモリ
+audio|音声
+input|入力
+replay|リプレイ
+timing|処理時間
+Normal Practice|通常練習
+Custom Practice|カスタム練習
+Spell Practice / Last Word|スペル練習・ラストワード
+Stage|ステージ
+Difficulty|難易度
+Start at|開始位置
+Stage start|最初から
+Chapter|区間
+Midboss|中ボス
+Boss|ボス
+Nonspell|通常攻撃
+Spell|スペル
+Frame|フレーム
+Section|区間
+Phase|段階
+No matching section|該当なし
+Dialogue|会話
+Starting values|初期値
+Start custom run|練習開始
+Repeat|繰り返し
+Stop after section|区間終了時に停止
+Lives|残機
+Bombs|ボム
+Power|パワー
+Gauge|人妖率
+Lock rank|ランク固定
+Score x10|スコア×１０
+Graze|かすり
+Point items|点アイテム
+Stage points|ステージ点数
+Time orbs|刻符
+Point value|点アイテムの価値
+Night|時刻
+Reset values|初期値に戻す
+Retry|再挑戦
+Title|タイトル
+Time|刻符
+High Score|最高得点
+Game|本編
+Practice|練習
+All|全機体
+Max bonus|最高ボーナス
+Captures / attempts     Hold X for bonus|取得数／挑戦数　Ｘで最高ボーナス
+A  Select      B  Back|Ａ　決定　　　Ｂ　戻る
+Imperishable Night|東方永夜抄
+Border|結界組
+Magic|詠唱組
+Scarlet|紅魔組
+Netherworld|幽冥組
+Reimu|霊夢
+Yukari|紫
+Marisa|魔理沙
+Alice|アリス
+Sakuya|咲夜
+Remilia|レミリア
+Youmu|妖夢
+Yuyuko|幽々子
+Last Spell|ラストスペル
+L x100   R x10   X fast   Custom runs are unranked|Ｌ百倍　Ｒ十倍　Ｘ高速　記録は保存されません
+Familiars|使い魔
+Recorded attempts|挑戦を記録します
+Clear the game to unlock|本編クリアで解放
+Press Key|キーを押してください
+Max Power Only|最大パワー時のみ
+Always|常時
+FPS Counter|FPS表示
+Sidebar|サイドバー
+Playfield|プレイ画面
+Both|両方
+None|なし

@@ -4,3 +4,6 @@
 [submodule "external/th08"]
 	path = external/th08
 	url = https://github.com/Ritosa2333/th08.git
+[submodule "external/Bunbunmaru"]
+	path = external/Bunbunmaru
+	url = https://github.com/ItsPoofy/Bunbunmaru.git

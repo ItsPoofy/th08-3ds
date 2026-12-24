@@ -1,29 +1,65 @@
-# Touhou 8 for Nintendo 3DS
+# Touhou 8 for the 3DS
 
-A native port of Touhou 8: Imperishable Night 1.00d. The first build starts directly in Stage 1 on Normal with the Border Team. Audio, menus, saves, and full-game progression are pending.
+<img src="packaging/icon.png" width="48" height="48" alt="Touhou 8 icon" />
 
-## Start Stage 1
+Touhou 8 for the 3DS is a port of **Touhou Eiyashou ~ Imperishable Night** for Old and New Nintendo 3DS and 2DS systems. It builds on [Ritosa2333/th08](https://github.com/Ritosa2333/th08).
 
-1. Copy the built `th08.3dsx` and your own TH08 1.00d `th08.dat` into `/3ds/th08/` on the SD card.
-2. Launch the port from the Homebrew Launcher.
+## Features
 
-Use the D-pad to move, A to shoot, B to bomb, L or R to focus, and Start to exit.
+- Start Custom Practice at a stage section, boss attack, spell card or specific frame.
+- Play in the original 4:3 layout or use a layout with a larger playfield on the top screen.
+- Show lives and bombs in the sidebar, above the Human/Youkai gauge or in both places.
+- Remap controls and set shooting and focus to toggle on a button press.
+- Show circular boss health bars, rank and frame rate.
+- Play in Japanese or English, including dialogue, spell names and Music Room commentary.
 
-## Build
+See [new features and settings](docs/features.md).
 
-Install devkitARM, libctru, citro3d, the 3DS CMake tools, Picasso, Python 3, and Ninja. Initialize the submodules:
+## Requirements
 
-```sh
-git submodule update --init
-```
+- A homebrew-enabled 3DS or 2DS.
+- The original Japanese **Imperishable Night 1.00d** with unmodified `th08.dat` and `thbgm.dat` files.
+- A Windows PC to run the asset converter.
+- DSP firmware dumped on your console for audio. See [3DS Hacks Guide](https://3ds.hacks.guide/finalizing-setup.html).
 
-On Windows, set `DEVKITPRO` and `DEVKITARM` to your SDK and toolchain directories, then run:
+## Installation
 
-```powershell
-cmake -G Ninja -S . -B build "-DCMAKE_TOOLCHAIN_FILE=cmake/Windows3DS.cmake" "-DCMAKE_BUILD_TYPE=Release"
-cmake --build build
-```
+1. Run `TH08-Asset-Converter.exe` on Windows. Select the original Japanese TH08 1.00d folder containing `th08.dat` and `thbgm.dat`, then choose a writable output folder.
+2. When the converter says **Assets ready**, copy its `assets` folder to `/3ds/th08/assets/` on the SD card.
+3. Copy `th08.3dsx` to `/3ds/th08/` for the Homebrew Launcher, or install `th08.cia` for the HOME Menu. Audio on hardware requires the homebrew DSP firmware.
 
-## Source
+## Updates
 
-The game logic and archive reader come from the [portable TH08 reimplementation](https://github.com/Ritosa2333/th08) by SteinsGateON, published by Ritosa2333 under MIT. [Prismriver](https://github.com/ItsPoofy/Prismriver) renders the stage and HUD on PICA200. Original game data and music belong to Team Shanghai Alice.
+Open **Option > Check for Updates** and press A to install. If a download stops, check again to resume it.
+
+## Controls
+
+| Input | Default action |
+| --- | --- |
+| D-pad / Circle Pad | Move |
+| A | Shoot / confirm |
+| B | Bomb / back |
+| L | Focus |
+| Y | Skip dialogue |
+| START | Pause |
+| SELECT | Quit |
+
+Change bindings in **Option > Controls > Key Config**.
+
+## Reporting bugs
+
+Report problems in [Issues](https://github.com/ItsPoofy/th08-3ds/issues). Include your console model or emulator version, the build you used, and the steps to reproduce the problem. For crashes, attach `/3ds/th08/startup.log` and a Luma crash dump if available.
+
+## Building from source
+
+Touhou 8 uses [Prismriver](https://github.com/ItsPoofy/Prismriver) for rendering and [Bunbunmaru](https://github.com/ItsPoofy/Bunbunmaru) for updates.
+
+See the [build instructions](docs/build.md) for the required artwork, fonts and tools.
+
+## Credits
+
+- ZUN / Team Shanghai Alice (original game)
+- SteinsGateON and [Ritosa2333/th08](https://github.com/Ritosa2333/th08) (portable engine)
+- ItsPoofy (3DS port)
+- [thprac](https://github.com/touhouworldcup/thprac) (Custom Practice reference)
+- [Touhou Patch Center](https://www.thpatch.net/wiki/Th08) (English translation)

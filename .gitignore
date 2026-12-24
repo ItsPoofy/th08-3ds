@@ -6,3 +6,5 @@
 *.dat
 *.exe
 *.rpy
+__pycache__/
+*.pyc

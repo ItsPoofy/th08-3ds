@@ -1,0 +1,17 @@
+if(NOT TH08_NATIVE_COLLISION)
+    return()
+endif()
+# The original linked-list order remains authoritative. Only the count that
+# is queried repeatedly by the gameplay jobs becomes an O(1) lookup.
+file(READ "${portable}/th08_web/cpp/game/ItemPool.hpp" items_header)
+string(REPLACE "ItemPoolActions& actions;" "ItemPoolActions& actions; i32 timeOrbs=0;" items_header "${items_header}")
+string(REPLACE "    i32 time_orb_count()const;" "    void reset(){state.reset();timeOrbs=0;}\n    i32 time_orb_count()const{return timeOrbs;}" items_header "${items_header}")
+file(CONFIGURE OUTPUT "${game}/ItemPool.hpp" CONTENT "${items_header}" @ONLY)
+file(READ "${game}/ItemPool.cpp" items_source)
+string(REPLACE "        state.tail->next=item;" "        if(item->type==7)++timeOrbs;\n        state.tail->next=item;" items_source "${items_source}")
+string(REPLACE "void ItemPool::remove(ItemState& item){item.active=0;" "void ItemPool::remove(ItemState& item){if(item.type==7)--timeOrbs;item.active=0;" items_source "${items_source}")
+string(REPLACE "i32 ItemPool::time_orb_count()const{ i32 count=0;for(auto* p=state.head.next;p;p=p->next)if(p->type==7)count=wrapping_add(count,1);return count;}" "" items_source "${items_source}")
+file(CONFIGURE OUTPUT "${game}/ItemPool.cpp" CONTENT "${items_source}" @ONLY)
+file(READ "${portable}/th08_web/cpp/game/ItemSystem.hpp" items_system)
+string(REPLACE "void reset(){state->reset();" "void reset(){pool.reset();" items_system "${items_system}")
+file(CONFIGURE OUTPUT "${game}/ItemSystem.hpp" CONTENT "${items_system}" @ONLY)
