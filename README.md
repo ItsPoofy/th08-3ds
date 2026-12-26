@@ -25,13 +25,13 @@ Touhou 8 for the 3DS is a port of **Touhou Eiyashou ~ Imperishable Night** for O
 
 ## Installation
 
-### Drag and drop (CIA)
+### Drag and drop (CIA or 3DSX)
 
-Install `th08.cia` from the [latest release](https://github.com/ItsPoofy/th08-3ds/releases/latest) or scan the release QR code with FBI. The CIA can convert the files without a PC. This may take much longer than [conversion on Windows](#convert-on-windows-optional).
+[Download the latest release](https://github.com/ItsPoofy/th08-3ds/releases/latest). Install `th08.cia` with FBI or copy `th08.3dsx` to `/3ds/th08/` for the Homebrew Launcher.
 
 Drag the original files into an empty `/3ds/th08/assets/` folder on the SD card. Copy `th08.dat` and `thbgm.dat` directly into that folder.
 
-Launch the game and press **A** to convert.
+Launch the game and press **A**. The game downloads `th08-converter.bin` over Wi-Fi and converts the files on the 3DS. An interrupted download resumes on the next attempt. Conversion on the console may take much longer than [conversion on Windows](#convert-on-windows-optional).
 
 After verification, the game moves the original files to `/3ds/th08/backup/`. Press **A** to keep them or **X** twice to delete them.
 

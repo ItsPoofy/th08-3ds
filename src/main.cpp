@@ -134,7 +134,7 @@ bool Platform::Initialize()
 {
     if (!assets.Open())
     {
-        Status("Run the TH08 asset converter and copy its assets folder to /3ds/th08/.");
+        Status("Copy th08.dat and thbgm.dat into an empty /3ds/th08/assets/ folder and restart with Wi-Fi.");
         return false;
     }
     if (!renderer.Initialize() || !Th08Ctr::InitializeFonts(fonts))
@@ -149,7 +149,7 @@ bool Platform::Initialize()
     if (!audio.Open(assets))
         Status("DSP audio is unavailable.");
     else if (!audio.MusicAvailable())
-        Status("Cannot find prepared soundtrack. Run the asset converter.");
+        Status("Soundtrack missing. Convert the original files again.");
     reset_device();
     if (!game->initialize())
     {

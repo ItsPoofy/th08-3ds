@@ -151,13 +151,13 @@ bool Render::Initialize()
     // Both screens share a separate composition budget.
     constexpr unsigned FrameVertices = 48000;
     constexpr unsigned CompositionVertices = 4096;
-    screen = TouhouCtr::stereo.Initialize(512);
+    screen = TouhouCtr::stereo.Initialize();
     bottom = TouhouCtr::CreateScreenTarget(GFX_BOTTOM);
-    if (!screen || !bottom || !scene.Initialize(SceneWidth, SceneHeight, GPU_RB_DEPTH16) ||
+    if (!screen || !bottom || !scene.Initialize(SceneWidth, SceneHeight, GPU_RB_DEPTH16, 1024) ||
         !sprites.Initialize(touhou_ctr_sprite_shader, sizeof(touhou_ctr_sprite_shader), FrameVertices - 16, CompositionVertices) ||
         !eyeFog.Initialize(sprites.UniformLocation("eyeFogRow")) || !Menu::InitFont())
         return false;
-    Mtx_Ortho(&screenClip, 0, scene.Texture().width, scene.Texture().height, 0, 0, 1, true);
+    Mtx_Ortho(&screenClip, 0, 512, scene.Texture().height, 0, 0, 1, true);
 #ifdef TH08_PERF_TEST
     if (auto *flag=std::fopen("sdmc:/3ds/th08/perf-old-clip.flag","r"))
     {
@@ -173,7 +173,7 @@ bool Render::Begin()
 {
     if (!frames.Begin())
         return false;
-    TouhouCtr::stereo.Begin();
+    TouhouCtr::stereo.Begin(true);
     sprites.ResetArena();
     Texture *hot = nullptr;
     unsigned highestUses = 1;
@@ -233,8 +233,6 @@ void Render::Clear()
     if (frames.IsOpen() && FlushBeforeSplit())
     {
         TouhouCtr::ClearTarget(scene.Target(), 0xff000000);
-        if (auto *other = TouhouCtr::stereo.World(); other && Menu::GameplayVisible())
-            C3D_RenderTargetClear(other, C3D_CLEAR_ALL, 0x000000ff, 0);
     }
 }
 
@@ -657,6 +655,7 @@ void Render::ApplyState(Texture *texture, bool world)
     // PICA scissors start at the bottom of the padded framebuffer, not
     // the top of the 240-pixel logical viewport. Match the orthographic map.
     const unsigned backingHeight = scene.Texture().height;
+    state.SetViewport(0, 0, 512, backingHeight);
 #ifdef TH08_PERF_TEST
     if (oldScissor)
         state.SetScissor(left, top, right, bottom);
@@ -691,7 +690,7 @@ void Render::Submit(GPU_Primitive_t mode, const Vertex *vertices, unsigned count
 {
     auto draw = [&] { sprites.quads.DrawArrays(mode, unsigned(vertices - sprites.Arena()), count); };
     if (Menu::GameplayVisible())
-        TouhouCtr::stereo.Submit(scene.Target(), sprites.ClipLocation(), stage ? 30.f : 0.f, 256.f, draw);
+        TouhouCtr::stereo.Submit(sprites.state, sprites.ClipLocation(), stage ? 30.f : 0.f, 256.f, draw);
     else
         draw();
     frames.NoteDraw();
@@ -814,7 +813,7 @@ void Render::draw(th08::Primitive primitive, th08::VertexFormat format, const vo
     if(indexedQuad){
         auto batch = [&] { sprites.quads.Draw(unsigned(out - sprites.Arena()), count); };
         if (Menu::GameplayVisible())
-            TouhouCtr::stereo.Submit(scene.Target(), sprites.ClipLocation(), stage ? 30.f : 0.f, 256.f, batch);
+            TouhouCtr::stereo.Submit(sprites.state, sprites.ClipLocation(), stage ? 30.f : 0.f, 256.f, batch);
         else
             batch();
         frames.NoteDraw();
@@ -840,9 +839,14 @@ void Render::clear_target(th08::u32 flags, th08::u32 color, float depth, th08::u
     if (flags & 1)
     {
         color |= 0xff000000;
-        if (auto *other = TouhouCtr::stereo.World(); other && Menu::GameplayVisible())
-            if (!TouhouCtr::ClearSurfaceRect(frames, sprites, *other, region, TouhouCtr::SwapRedBlue(color)))
+        if (TouhouCtr::stereo.Enabled() && Menu::GameplayVisible())
+        {
+            auto right = region;
+            right.left += 512;
+            right.right += 512;
+            if (!TouhouCtr::ClearSurfaceRect(frames, sprites, *scene.Target(), right, TouhouCtr::SwapRedBlue(color)))
                 Fail("right surface clear", flags);
+        }
         if (!TouhouCtr::ClearSurfaceRect(frames, sprites, *scene.Target(), region, TouhouCtr::SwapRedBlue(color)))
             Fail("clear surface", flags);
     }

@@ -4,5 +4,10 @@
   "version": "1.0.0",
   "format": 1,
   "title": "0x000400000f808000",
-  "assets": []
+  "assets": [],
+  "converter": {
+    "size": 58700,
+    "sha256": "3585013ad1f45830a8f3ab273e05f59e73838147ff5293d417e7178cbd50873f",
+    "classicOffset": 0
+  }
 }
