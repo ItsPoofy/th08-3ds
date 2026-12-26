@@ -1,3 +1,4 @@
+#include <touhou_ctr/AssetConversion.hpp>
 #include "Menu.hpp"
 #include <bunbunmaru.hpp>
 #include <unistd.h>
@@ -59,7 +60,7 @@ private:
     bool has_surface(i32 slot) override { return GetSurface(slot) && GetSurface(slot)->handle; }
     void draw_surface(i32 slot, i32 x, i32 y) override;
     void capture_screen(i32 slot) override;
-    bool capture_pending() override { return captured; }
+    bool capture_pending() override { return surfaceCaptureSlot >= 0; }
     bool capture_arcade(const th08::AnmLoadedSprite &sprite) override;
     bool capture_texture(const th08::TextureCaptureRequest &request) override;
     bool draw(th08::AnmVm &sprite, th08::TextAlignment align, u32 color, u32 outline, const char *value) override
@@ -81,7 +82,7 @@ private:
     void load_music(i32 slot, const char *path) override { audio.SetTrack(slot, path); }
     void play_audio(const char *path, i32 song) override;
     void stop_audio() override { audio.StopMusic(); }
-    void fade_music(float seconds) override { audio.Fade(seconds, 0); }
+    void fade_music(float seconds) override;
     void menu_music(th08::MenuMusic action, float seconds) override;
     void midi_reset() override { audio.StopMusic(); }
     void start_bgm() override { audio.PlaySlot(0); }
@@ -91,6 +92,7 @@ private:
     void replay_error() override { Status("Could not read the replay."); }
 
     Surface *GetSurface(i32 index) { return unsigned(index) < surfaces.size() ? &surfaces[index] : nullptr; }
+    void CaptureSurface(i32 slot);
     bool QueueCapture(u32 handle, SurfaceRect from, SurfaceRect to);
     void UnlockMusic(i32 song);
     void Status(const char *text);
@@ -113,9 +115,10 @@ private:
     {
         return game->in_game() && !game->game.paused && !game->game.retrying &&
                game->supervisor.state.active == game->supervisor.state.target &&
-               !capture.handle && !captured;
+               !capture.handle && surfaceCaptureSlot < 0;
     }
-    bool captured = false, graphicsError = false;
+    i32 surfaceCaptureSlot = -1;
+    bool graphicsError = false;
 };
 
 void Platform::Status(const char *value)
@@ -191,6 +194,13 @@ bool Platform::present()
         game->textures.release(capture.handle);
         capture = {};
     }
+    // Retail RequestCapture records a slot during update; TakeScreencaptures
+    // completes it only after the draw chain, with ANM texture captures first.
+    if (surfaceCaptureSlot >= 0)
+    {
+        CaptureSurface(surfaceCaptureSlot);
+        surfaceCaptureSlot = -1;
+    }
     renderer.Present();
     const i32 currentScene = game->supervisor.state.active;
     const i32 currentStage = game->in_game() ? game->game.globals.stage : -1;
@@ -204,7 +214,6 @@ bool Platform::present()
             std::fflush(log);
         }
     }
-    captured = false;
     return !graphicsError && !renderer.Failed();
 }
 
@@ -212,6 +221,9 @@ void Platform::reset_device()
 {
     game->renderer.flush();
     renderer.Reset();
+    th08::RenderCommands textureStages(renderer);
+    textureStages.SetColorOp(game->renderer.color_compositing_disabled ? th08::ColorOp::SelectFirst : th08::ColorOp::Modulate);
+    textureStages.SetDiffuseArg(game->renderer.vertex_buffer_disabled ? th08::TextureArg::Diffuse : th08::TextureArg::Factor);
     const auto options = game->session.display_config.options;
     renderer.set_depth_test(!(options&64));
     renderer.set_fog(!(options&1024));
@@ -269,11 +281,14 @@ void Platform::draw_surface(i32 slot, i32 x, i32 y)
 
 void Platform::capture_screen(i32 slot)
 {
+    if (surfaceCaptureSlot < 0 && GetSurface(slot))
+        surfaceCaptureSlot = slot;
+}
+
+void Platform::CaptureSurface(i32 slot)
+{
     auto *surface = GetSurface(slot);
     if (!surface)
-        return;
-    begin_frame();
-    if (!renderer.IsOpen())
         return;
     release_surface(slot);
     th08::TexturePixels pixels;
@@ -284,8 +299,7 @@ void Platform::capture_screen(i32 slot)
         return;
     *surface = {handle, 640, 480};
     game->renderer.flush();
-    captured = renderer.Capture(handle, {0, 0, 320, 240}, {0, 0, 320, 240});
-    graphicsError |= !captured;
+    graphicsError |= !renderer.Capture(handle, {0, 0, 320, 240}, {0, 0, 320, 240});
 }
 
 bool Platform::QueueCapture(u32 handle, SurfaceRect from, SurfaceRect to)
@@ -309,6 +323,10 @@ bool Platform::capture_arcade(const th08::AnmLoadedSprite &sprite)
 
 bool Platform::capture_texture(const th08::TextureCaptureRequest &request)
 {
+    // Unlike the stage-transition/arcade callers, pause/retry observes
+    // retail SetTextureCaptureParams' failure and retries its initialization.
+    if (capture.handle)
+        return false;
     const auto *animation = game->library.get(request.index);
     if (!animation || !animation->spriteCount || request.source_x < 0 || request.source_y < 0 ||
         request.dest_x < 0 || request.dest_y < 0 || request.source_width <= 0 || request.source_height <= 0 ||
@@ -323,12 +341,16 @@ bool Platform::capture_texture(const th08::TextureCaptureRequest &request)
 
 void Platform::UnlockMusic(i32 song)
 {
-    if (unsigned(song) < 32 && (!game->in_game() || !(game->game.globals.game_flags&10)))
+    const auto mode = game->session.display_config.music;
+    if ((mode == 1 || mode == 2) && unsigned(song) < 32 &&
+        (!game->in_game() || !(game->game.globals.game_flags&10)))
         game->session.statistics.music_unlocked[song] = 1;
 }
 
 bool Platform::play_music(i32 slot, i32 song)
 {
+    Th08Ctr::Menu::encounterSlot = Th08Ctr::Practice::active && Th08Ctr::Practice::bossStart && slot == 0 ? 1 : slot;
+    Th08Ctr::Menu::lastBossSpell = -1;
     if (Th08Ctr::Practice::active && Th08Ctr::Practice::bossStart && slot == 0)
         return !audio.PlaySlot(1);
     UnlockMusic(song);
@@ -343,6 +365,20 @@ void Platform::play_audio(const char *path, i32 song)
     audio.PlayFile(path);
 }
 
+void Platform::fade_music(float seconds)
+{
+    // The wave command stores integer seconds after compensating for
+    // the persistent gameplay rate (MusicControl::fade, command 5).
+    if (game->session.display_config.music == 1)
+    {
+        const float rate = game->animations.timing.rate;
+        if (rate != 0 && !(rate > 1))
+            seconds = th08::Scalar::div(seconds, rate);
+        seconds = th08::Extended::from_int(th08::Scalar::truncate(seconds)).to_float();
+    }
+    audio.Fade(seconds, Th08Ctr::Audio::FadeKind::Out);
+}
+
 void Platform::menu_music(th08::MenuMusic action, float seconds)
 {
     switch (action)
@@ -350,35 +386,18 @@ void Platform::menu_music(th08::MenuMusic action, float seconds)
     case th08::MenuMusic::Pause: audio.Pause(true); break;
     case th08::MenuMusic::Resume: audio.Pause(false); break;
     case th08::MenuMusic::Stop: audio.StopMusic(); break;
-    case th08::MenuMusic::FadeIn:
-    case th08::MenuMusic::PartialFadeIn: audio.Fade(seconds, 1); break;
-    case th08::MenuMusic::PartialFadeOut: audio.Fade(seconds, .35f); break;
+    case th08::MenuMusic::FadeIn: audio.Fade(seconds, Th08Ctr::Audio::FadeKind::In); break;
+    case th08::MenuMusic::PartialFadeIn: audio.Fade(seconds, Th08Ctr::Audio::FadeKind::PartialIn); break;
+    case th08::MenuMusic::PartialFadeOut: audio.Fade(seconds, Th08Ctr::Audio::FadeKind::PartialOut); break;
     }
 }
+
+#include "FrameAudit.inc"
 
 void Platform::Run()
 {
 #ifdef TH08_PERF_TEST
-    bool dumpImage=false, visualChecks=false;
-    if(auto *flag=std::fopen("sdmc:/3ds/th08/perf-dump.flag","r")){std::fclose(flag);dumpImage=true;}
-    if(auto *flag=std::fopen("sdmc:/3ds/th08/perf-checkpoints.flag","r")){std::fclose(flag);visualChecks=true;}
-    auto *parity=std::fopen("sdmc:/3ds/th08/perf-parity.flag","r");
-    std::FILE *trace=nullptr;
-    if(parity)
-    {
-        std::fclose(parity);
-        trace=std::fopen("sdmc:/3ds/th08/perf-trace.txt","w");
-    }
-    unsigned count=0;
-    constexpr unsigned MaxSamples=5760;
-    unsigned samples=480;
-    if (auto *selection=std::fopen("sdmc:/3ds/th08/perf-frames.txt","r"))
-    {
-        unsigned choice=0;
-        if(std::fscanf(selection,"%u",&choice)==1 && choice>=120 && choice<=MaxSamples && choice%120==0)
-            samples=choice;
-        std::fclose(selection);
-    }
+    PerformanceFrameAudit performanceAudit;
 #endif
     namespace Profile = TouhouCtr::Profiler;
     static constexpr const char *updates[] = {
@@ -409,43 +428,8 @@ void Platform::Run()
         if (!Bunbunmaru::Active() && (hidKeysDown() & KEY_SELECT))
             game->close();
 #ifdef TH08_MENU_AUDIT
-        static FILE *commands = std::fopen("sdmc:/3ds/th08/menu-audit.txt","r");
-        static int wait = 0;
-        Th08Ctr::Menu::auditKey = 0;
-        if (wait == 0) {
-            unsigned key;
-            int id;
-            if (!commands || std::fscanf(commands,"%u %d %d",&key,&wait,&id)!=3) {
-                std::fprintf(log,"audit complete\n");
-                std::fflush(log);
-                break;
-            }
-            if (id) {
-                C3D_FrameSync();
-                std::fprintf(log,"capture %d scene=%d title=%d step=%d cursor=%d music=%d result=%d\n",
-                    id,game->supervisor.state.active,game->title.menus.state.currentScreen,
-                    game->title.menus.state.currentScreenState,game->title.menus.state.cursor,
-                    game->music.state.count,game->results.controls.state.currentState);
-                std::fflush(log);
-                char path[100];
-                std::snprintf(path,sizeof path,"sdmc:/3ds/th08/menu-audit-%d.rgb",id);
-                if (auto *file=std::fopen(path,"wb")) {
-                    for(auto screen : {GFX_TOP,GFX_BOTTOM}) {
-                        u16 w,h;
-                        auto *data=gfxGetFramebuffer(screen,GFX_LEFT,&w,&h);
-                        GSPGPU_InvalidateDataCache(data,w*h*3);
-                        // Copy across the linear heap in page-sized reads before SD I/O.
-                        std::vector<unsigned char> pixels(w*h*3);
-                        std::memcpy(pixels.data(),data,pixels.size());
-                        for (size_t offset=0;offset<pixels.size();offset+=4096)
-                            std::fwrite(pixels.data()+offset,1,std::min<size_t>(4096,pixels.size()-offset),file);
-                    }
-                    std::fclose(file);
-                }
-            }
-            Th08Ctr::Menu::auditKey = key;
-        }
-        --wait;
+        if (!MenuFrameAudit::Step(game.get(), log))
+            break;
 #endif
         const auto &supervisor = game->supervisor.state;
         if (supervisor.active == int(th08::Scene::Game) &&
@@ -507,64 +491,7 @@ void Platform::Run()
             audio.Process();
         }
 #ifdef TH08_PERF_TEST
-        if (stage >= 0 && ++count > 31 && count <= 31 + samples)
-        {
-            const unsigned n = count - 31;
-            if(visualChecks && log && (n==120 || n==360 || n==480 || n==541 || n==548 || n==600 ||
-                n==960 || n==1680 || n==1920 || n==2400 || n%1200==0))
-                std::fprintf(log,"VISUAL n=%u hash=%08lx\n",n,static_cast<unsigned long>(renderer.PerfPlayfieldHash()));
-            if(trace)
-            {
-                const auto &g=game->game;
-                const auto &rng=game->session.random;
-                const auto &p=g.player_state.motion.movement.position;
-                const auto bits=[](float v){return static_cast<unsigned>(std::bit_cast<th08::u32>(v));};
-                unsigned long actors=2166136261u;
-                const auto add=[&](unsigned word){actors=(actors^word)*16777619u;};
-                for(unsigned i=0;i<1536;++i)
-                {
-                    const auto &b=g.projectile_pool.bullets[i];
-                    if(!b.state)continue;
-                    add(i);add(b.state);add(b.flags);add(b.grazed);
-                    add(bits(b.position.x));add(bits(b.position.y));
-                    add(bits(b.velocity.x));add(bits(b.velocity.y));
-                    add(b.active_time.current);
-                }
-                for(unsigned i=0;i<256;++i)
-                {
-                    const auto &l=g.projectile_pool.lasers[i];
-                    if(!l.in_use)continue;
-                    add(i);add(l.state);add(bits(l.position.x));add(bits(l.position.y));
-                    add(bits(l.angle));add(bits(l.width));add(bits(l.start_offset));add(bits(l.end_offset));
-                }
-                unsigned long numbers=2166136261u;
-                const auto &v=game->session.numbers;
-                const unsigned stable[]{v.score,unsigned(v.graze),unsigned(v.points),unsigned(v.gauge),
-                    unsigned(v.clock_time),unsigned(v.time_orbs),bits(v.lives),bits(v.bombs),bits(v.power)};
-                for(const auto word:stable)numbers=(numbers^word)*16777619u;
-                std::uint32_t itemsHash=2166136261u;
-                const auto itemWord=[&](unsigned value){itemsHash=(itemsHash^value)*16777619u;};
-                for(auto *item=g.items.status().head.next;item;item=item->next){
-                    itemWord(unsigned(item->type));itemWord(unsigned(item->state));
-                    itemWord(bits(item->position.x));itemWord(bits(item->position.y));itemWord(bits(item->position.z));
-                    itemWord(bits(item->velocity.x));itemWord(bits(item->velocity.y));itemWord(bits(item->velocity.z));
-                    itemWord(unsigned(item->timer.current));itemWord(bits(item->timer.fraction));
-                }
-                std::fprintf(trace,"%u %d %lu %u %u %u %08x %08x %u %08lx %08lx %08lx\n",
-                    n,stage,static_cast<unsigned long>(g.playback.stream.frame),unsigned(g.globals.game_flags),
-                    unsigned(rng.seed),unsigned(rng.calls),bits(p.x),bits(p.y),unsigned(g.player_state.life.state),numbers,actors,static_cast<unsigned long>(itemsHash));
-            }
-            if (n == samples)
-            {
-                if (trace)
-                {
-                    std::fclose(trace);
-                    trace = nullptr;
-                }
-                if (dumpImage)
-                    renderer.PerfDumpScene();
-            }
-        }
+        performanceAudit.Observe(game.get(), renderer, log, stage);
 #endif
         if (!frames)
             gspWaitForVBlank();
@@ -585,7 +512,7 @@ void Platform::Run()
         Status("TH08 stopped. See startup.log.");
     }
 #ifdef TH08_PERF_TEST
-    if(trace)std::fclose(trace);
+    performanceAudit.CloseTrace();
 #endif
     Profile::Shutdown();
     active = nullptr;
@@ -600,9 +527,14 @@ int main(int argc, char **argv)
 
     mkdir("sdmc:/3ds", 0777);
     mkdir(DataFolder, 0777);
+    if (!TouhouCtr::ConvertOriginalAssets(DataFolder))
+    {
+        gfxExit();
+        return 0;
+    }
     TouhouCtr::Log::Initialize(DataFolder);
     auto *log = std::fopen(LogPath, "w");
-    if (C3D_Init(C3D_DEFAULT_CMDBUF_SIZE))
+    if (C3D_Init(2 * 1024 * 1024))
     {
         {
             Platform platform(log);

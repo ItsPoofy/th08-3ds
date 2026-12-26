@@ -55,6 +55,29 @@ void SyncSelection(Pick pick) {
   }
 }
 
+void ReturnToPracticeShot() {
+  returnToPracticeShot = false;
+  if (!app || !app->title.active())
+    return;
+  auto &menus = app->title.menus;
+  auto &context = app->title.context;
+  context.character = setup.character;
+  context.flags.isPracticeMode = true;
+  context.flags.isSpellPractice = false;
+  customSelection = true;
+  customExtra = setup.difficulty == 4;
+  menus.state.practiceState = 0;
+  menus.ChangeCurrentScreen(th08::TitleCurrentScreen_CharacterSelectPractice);
+  menus.state.cursor = setup.character;
+  page = PracticeMode;
+  cursor = 1;
+  visible = transitioning = armed = false;
+  SyncSelection(Pick::Team);
+  choosingShot = true;
+  shotFrames = MenuFrames;
+  member = setup.character >= 4 ? 1 + (setup.character - 4) % 2 : 0;
+}
+
 void UpdateSelection() {
   turnFrame = std::min(turnFrame + 1, 8);
   levelFrame = std::min(levelFrame + 1, MenuFrames);
@@ -181,21 +204,27 @@ void UpdateSelection() {
         th08::TitleCurrentScreen_CharacterSelectPractice) {
       if (accept && customSelection) {
         mixer->Sound(10, 0, 0, false);
+        const int difficulty = PickLevel();
+        const bool sameSelection = resumePracticeSetup &&
+            setup.character == state.cursor && setup.difficulty == difficulty;
         setup.character = state.cursor;
-        setup.difficulty = PickLevel();
-        setup.stage = customExtra ? 8 : 0;
+        setup.difficulty = difficulty;
         const unsigned mask = PracticeMask(setup.character, setup.difficulty);
         if (!mask)
           return;
-        while (!(mask & (1u << setup.stage)))
-          ++setup.stage;
-        setup.target = Target::Start;
-        setup.section = setup.phase = 0;
+        if (!sameSelection || !(mask & (1u << setup.stage))) {
+          setup.stage = customExtra ? 8 : 0;
+          while (!(mask & (1u << setup.stage)))
+            ++setup.stage;
+          setup.target = Target::Start;
+          setup.section = setup.phase = 0;
+        }
         ctx.character = state.cursor;
         app->title.menus.ChangeCurrentScreen(
             th08::TitleCurrentScreen_StartMenu);
         state.cursor = 3;
-        Open(Custom);
+        Open(Custom, sameSelection ? customRow : 0);
+        resumePracticeSetup = false;
       } else if (accept)
         selectionInput = th08::Enter;
       return;
@@ -229,8 +258,8 @@ void DrawPickScores(int id, bool stage) {
   if (stage) {
     const auto &scores = app->title.context.practice_scores[id];
     for (int i = 0; i < 8; ++i) {
-      std::snprintf(value, sizeof value, "Stage %s   %09u", stages[i],
-                    unsigned(scores.high_scores[i][PickLevel()]) * 10);
+      std::snprintf(value, sizeof value, "Stage %s   %09llu", stages[i],
+                    ScoreDisplay::Value(scores.high_scores[i][PickLevel()]));
       AsciiText(106, 141 + 12 * i, value, 10,
                 i == app->title.menus.state.cursor ? gold : white, 1, 310);
     }
@@ -244,23 +273,26 @@ void DrawPickScores(int id, bool stage) {
     Label(17, y, value, 12);
     std::snprintf(value, sizeof value, "%.8s", entry.name);
     Label(63, y, value, 12, white, 72);
-    std::snprintf(value, sizeof value, "%09u",
-                  entry.score * 10 + entry.retries);
+    std::snprintf(value, sizeof value, "%09llu",
+                  ScoreDisplay::Value(entry.score, entry.retries));
     Label(151, y, value, 12, white, 92);
   }
 }
 
-void DrawConfirmation() {
+void DrawConfirmation(float fade, bool selectedYes) {
   const bool jp = options.japanese;
   const auto &sheet = jp ? Art::pauseJaList : Art::pauseUsList;
-  const float fade = PanelBackdropOpacity(std::min(9, askFrames) * 15 / 9);
   Screen::Solid(0, 0, 0, 320, 240, Rgba(0, 0, 0, int(217 * fade)));
   Tile(sheet[4], 160, 76, .86f, int(255 * fade), true);
   for (int i = 0; i < 2; ++i) {
-    const bool selected = yes == (i == 0);
+    const bool selected = selectedYes == (i == 0);
     Tile(sheet[7 + i], 100 + 120 * i, selected ? 126 : 128,
          selected ? .9f : .83f, int(fade * (selected ? 255 : 179)), true);
   }
+}
+
+void DrawConfirmation() {
+  DrawConfirmation(PanelBackdropOpacity(std::min(9, askFrames) * 15 / 9), yes);
 }
 
 bool DrawSelection(bool top) {

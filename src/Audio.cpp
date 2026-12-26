@@ -1,3 +1,5 @@
+#include <touhou_ctr/EffectMixer.hpp>
+#include <opendsp.h>
 #include "Menu.hpp"
 #include "Audio.hpp"
 
@@ -34,16 +36,15 @@ std::string Stem(const char *path)
     return name;
 }
 
-// Keep quieter voices linear. Round off peaks before the mix reaches NDSP.
-s16 Limit(s32 sample)
+// DirectSound pan attenuates only the opposite channel, in hundredths
+// of a dB. Preserve full balance and the explicitly silent end point.
+float PanGain(th08::i32 attenuation)
 {
-    constexpr int Knee = 24576, Range = 32768-Knee;
-    const int magnitude = std::abs(sample);
-    if (magnitude <= Knee)
-        return sample;
-    const int limited = std::min(32767, 32768-Range*Range/(Range+magnitude-Knee));
-    return sample < 0 ? -limited : limited;
+    if (attenuation >= 10000)
+        return 0.f;
+    return attenuation <= 0 ? 1.f : std::pow(10.f, -attenuation / 2000.f);
 }
+
 }
 
 Audio::~Audio()
@@ -59,7 +60,7 @@ Audio::~Audio()
     {
         StopMusicLocked();
         ndspChnReset(EffectChannel);
-        ndspExit();
+        opendspExit();
     }
     for (auto &slot : musicBuffers)
         for (auto &buffer : slot)
@@ -72,7 +73,7 @@ Audio::~Audio()
 
 bool Audio::Open(Assets &assets)
 {
-    if (R_FAILED(ndspInit()))
+    if (R_FAILED(opendspInit()))
         return false;
     ready = true;
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
@@ -233,7 +234,8 @@ bool Audio::StartTrack(std::shared_ptr<Track> track)
     paused = false;
     needsPrime = true;
     gain = 1;
-    fadeFrames = 0;
+    musicFade.state = {};
+    musicFade.buffer = 1;  // synthetic handle for the separate music sink
     nextBlock = musicSlot = 0;
     LightEvent_Signal(&event);
     return true;
@@ -251,6 +253,7 @@ void Audio::StopMusicLocked()
     clearedAt = ndspGetFrameCount();
     waitForDsp = true;
     music.reset();
+    musicFade.buffer = 0;
 }
 
 void Audio::StopMusic()
@@ -259,6 +262,7 @@ void Audio::StopMusic()
         return;
     Lock guard(lock);
     StopMusicLocked();
+    musicFade.state = {};
 }
 
 void Audio::MusicMix()
@@ -269,34 +273,38 @@ void Audio::MusicMix()
     ndspChnSetMix(1, right);
 }
 
-void Audio::Fade(float seconds, float target)
+th08::i32 Audio::MusicFadeSink::stop(th08::u32)
+{
+    owner.StopMusicLocked();
+    return 0;
+}
+
+th08::i32 Audio::MusicFadeSink::volume(th08::u32, th08::i32 attenuation)
+{
+    // DirectSound attenuation is hundredths of a dB; preserve the port's
+    // user volume multiplier and safe mix headroom separately in MusicMix.
+    owner.gain = attenuation <= -10000 ? 0.f : std::pow(10.f, attenuation / 2000.f);
+    owner.MusicMix();
+    return 0;
+}
+
+void Audio::Fade(float seconds, FadeKind kind)
 {
     if (!worker)
         return;
     Lock guard(lock);
-    from = gain;
-    to = target;
-    fadeFrames = unsigned(std::clamp(seconds, 0.f, 30.f)*60.f)+1;
-    fadeStep = 0;
+    musicFade.fade(static_cast<th08::i32>(kind), seconds);
 }
 
 void Audio::UpdateFade()
 {
-    // Fade counters are owned by the game thread. Avoid waiting on a refill
-    // just to check an inactive fade.
-    if (!worker || !fadeFrames)
+    // The retail fade interpreter shares the game thread's frame clock.
+    // Avoid waiting on an audio refill merely to check an inactive fade.
+    if (!worker || !musicFade.state.type)
         return;
     Lock guard(lock);
-    if (!music || !fadeFrames)
-        return;
-    gain = std::lerp(from, to, float(++fadeStep)/fadeFrames);
-    MusicMix();
-    if (fadeStep == fadeFrames)
-    {
-        fadeFrames = 0;
-        if (!gain)
-            StopMusicLocked();
-    }
+    if (music)
+        musicFade.update_all();
 }
 
 Audio::Playback Audio::Position()
@@ -324,6 +332,7 @@ void Audio::Seek(float fraction)
     auto track = music;
     StopMusicLocked();
     music = std::move(track);
+    musicFade.buffer = 1;
     const auto &starts = music->starts;
     const unsigned frame = std::clamp(fraction, 0.f, 1.f) * music->header.loopEnd;
     nextBlock = std::upper_bound(starts.begin(), starts.end(), frame) - starts.begin() - 1;
@@ -365,7 +374,7 @@ void Audio::Process()
 th08::i32 Audio::pan(th08::u32 id, th08::i32 amount)
 {
     if (id && id <= pans.size())
-        pans[id-1] = std::clamp(amount/4000.f, -1.f, 1.f);
+        pans[id-1] = std::clamp(amount, -10000, 10000);
     return 0;
 }
 
@@ -382,9 +391,10 @@ th08::i32 Audio::play(th08::u32 id, th08::u32, th08::u32)
         return -1;
     Lock guard(effectsLock);
     auto &voice = voices[id-1];
-    const auto p = pans[id-1], g = loudness[id-1] * std::max(1.f, Menu::options.effects*.01f);
-    voice = {0, voice.position, voice.active ? 32u : 0u, int(32768*g*(1-std::max(p, 0.f))),
-             int(32768*g*(1+std::min(p, 0.f))), true};
+    const auto p = pans[id-1];
+    const auto g = loudness[id-1] * std::max(1.f, Menu::options.effects*.01f);
+    voice = {0, voice.position, voice.active ? 32u : 0u, int(32768*g*PanGain(p)),
+             int(32768*g*PanGain(-p)), true};
     LightEvent_Signal(&event);
     return 0;
 }
@@ -450,28 +460,12 @@ void Audio::Mix(s16 *output)
         if (!voice.active)
             continue;
         const auto &sample = samples[th08::sound_definitions[i].sample];
-        const auto frames = sample.pcm.size()/sample.channels;
-        const auto at = [&](unsigned frame, unsigned channel) -> int {
-            return frame < frames ? sample.pcm[frame*sample.channels+(sample.channels == 2 ? channel : 0)] : 0;
-        };
-        const auto count = std::min<unsigned>(MixFrames, frames-voice.position);
-        for (unsigned frame = 0; frame < count; frame++)
-        {
-            int l = at(voice.position, 0), r = at(voice.position, 1);
-            if (voice.ramp)
-            {
-                l = (l*int(32-voice.ramp) + at(voice.tail, 0)*int(voice.ramp))/32;
-                r = (r*int(32-voice.ramp) + at(voice.tail, 1)*int(voice.ramp))/32;
-                voice.ramp--;
-                voice.tail++;
-            }
-            ++voice.position;
-            mixed[frame*2] += (l*voice.left)>>15;
-            mixed[frame*2+1] += (r*voice.right)>>15;
-        }
+        const unsigned frames = sample.pcm.size() / sample.channels;
+        TouhouCtr::EffectMixer::MixVoice(
+            {sample.pcm.data(), frames, sample.channels, voice.left, voice.right}, voice, MixFrames, mixed);
         voice.active = voice.position < frames;
     }
-    std::transform(std::begin(mixed), std::end(mixed), output, Limit);
+    std::transform(std::begin(mixed), std::end(mixed), output, TouhouCtr::EffectMixer::LimitPeak);
 }
 
 void Audio::PumpEffects()

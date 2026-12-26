@@ -1,6 +1,7 @@
 #include <touhou_ctr/PortraitBlend.hpp>
 #include <touhou_ctr/Log.hpp>
 #include "Menu.hpp"
+#include "ScoreDisplay.hpp"
 #include <bunbunmaru.hpp>
 #include "Assets.hpp"
 #include "Audio.hpp"
@@ -12,12 +13,12 @@
 #include "ui_atlas.hpp"
 #include <3ds.h>
 #include <GameApplication.hpp>
+#include <SpellCatalogData.hpp>
 #include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <touhou_ctr/Log.hpp>
 #include <touhou_ctr/ScreenBatch.hpp>
 #include <touhou_ctr/TiledTexture.hpp>
 #include <type_traits>
@@ -49,15 +50,16 @@ enum Page {
 };
 Page page = Prompt;
 bool customSelection, customExtra;
+bool returnToPracticeShot, resumePracticeSetup;
 int askFrames, selectionInput = -1;
 bool yes;
-enum class ListKind { Stages, Targets, Sections };
+enum class ListKind { Stages, Targets, Sections, Phases };
 ListKind listKind;
 char listLabels[64][52];
 th08::GameApplication *app;
 Assets *files;
 Audio *mixer;
-C3D_Tex buttonSheet{}, atlas{}, backgrounds{},
+C3D_Tex buttonSheets[std::size(Buttons::pages)]{}, atlas{}, backgrounds[2]{},
     artPages[std::size(UiArt::pixels)]{};
 bool replacement, ready, visible, extraUnlocked, spellsUnlocked, armed, fire,
     focus, dirty;
@@ -116,6 +118,56 @@ inline constexpr int MenuFrames = 18;
 inline constexpr int PanelEntranceFrames = 26;
 inline constexpr int PanelBackdropFrames = 15;
 inline constexpr int PanelReturnStep = 2;
+
+// Custom practice has a deferred confirmation; other title prompts continue
+// to use their existing askFrames/yes path.
+struct PracticeConfirmation {
+  enum class Phase { Idle, Opening, ClosingCancel, ClosingAccept };
+  enum class Completion { None, Cancelled, Accepted };
+  Phase phase = Phase::Idle;
+  int frame = 0;
+  bool yes = false;
+  float closingOpacity = 0;
+
+  bool Active() const { return phase != Phase::Idle; }
+  bool Closing() const {
+    return phase == Phase::ClosingCancel || phase == Phase::ClosingAccept;
+  }
+  bool Ready() const { return phase == Phase::Opening && frame >= 4; }
+  static float Progress(int frame) {
+    const float t = std::clamp(float(frame) / MenuFrames, 0.f, 1.f);
+    return t * t * (3 - 2 * t);
+  }
+  float Opacity() const {
+    if (!Active())
+      return 0;
+    return Closing() ? closingOpacity * (1 - Progress(frame)) : Progress(frame);
+  }
+  void Open() {
+    *this = {};
+    phase = Phase::Opening;
+  }
+  void Close(bool accept) {
+    if (!Ready())
+      return;
+    closingOpacity = Opacity();
+    phase = accept ? Phase::ClosingAccept : Phase::ClosingCancel;
+    frame = 0;
+  }
+  Completion Advance() {
+    if (!Active())
+      return Completion::None;
+    frame = std::min(frame + 1, MenuFrames);
+    if (!Closing() || frame < MenuFrames)
+      return Completion::None;
+    const auto completion = phase == Phase::ClosingAccept ?
+        Completion::Accepted : Completion::Cancelled;
+    *this = {};
+    return completion;
+  }
+};
+PracticeConfirmation practiceConfirmation;
+
 inline float PanelBackdropOpacity(int frame) {
   const float t = std::clamp(float(frame) / PanelBackdropFrames, 0.f, 1.f);
   return t * t * (3 - 2 * t);
@@ -160,6 +212,8 @@ void Save() {
                         sizeof config);
 }
 void Open(Page next, int row = 0) {
+  if (next != Custom)
+    practiceConfirmation = {};
   if (page == Main)
     mainRow = cursor;
   if (page == Custom)
@@ -194,7 +248,9 @@ void Back() {
     Open(Main, mainRow);
     break;
   case Custom:
-    Open(PracticeMode, 1);
+    // Leave the title callback before switching its underlying screen.
+    customRow = cursor;
+    returnToPracticeShot = resumePracticeSetup = true;
     break;
   case PracticeList:
   case Resources:
@@ -269,12 +325,18 @@ bool PracticeAllowed() {
   return SpellPracticeAvailable() && KnownSpell(PracticeSpell(setup.section));
 }
 
-int Build(int direction = 0, bool accept = false) {
+// Numeric values are the original title controller's action protocol.
+enum class TitleAction : int {
+  None = -1, Start = 0, Extra = 1, SpellPractice = 2, Practice = 3,
+  Replay = 4, Records = 5, Music = 6
+};
+
+TitleAction Build(int direction = 0, bool accept = false) {
   count = 0;
-  int action = -1;
-  auto &c = app->session.display_config;
-  auto &o = options;
-  auto &s = setup;
+  TitleAction action = TitleAction::None;
+  auto &configuration = app->session.display_config;
+  auto &settings = options;
+  auto &practice = setup;
   auto row = [&](const char *name, bool enabled = true) {
     rows[count] = {name, {}, enabled};
     return count++ == cursor && enabled;
@@ -282,18 +344,26 @@ int Build(int direction = 0, bool accept = false) {
   auto option = [&](const char *label, auto &value, int maximum,
                     const char *const *names = nullptr, int minimum = 0,
                     int step = 1) {
-    bool changed = row(label) && (direction || accept);
+    const bool topOnly = page == Display && (names == quickInfo || names == bars);
+    const bool enabled = !topOnly || options.layout == 0;
+    bool changed = row(label, enabled) && (direction || accept);
     if (changed) {
-      int speed = maximum > 100 && (held & KEY_L)                        ? 100
-                  : maximum > 100 && (held & KEY_X) && page == Resources ? 1000
-                  : maximum > 100 && (held & KEY_R)                      ? 10
-                                                                         : 1;
-      const long long next =
+      int speed = 1;
+      if (maximum > 100) {
+        if (held & KEY_L)
+          speed = 100;
+        else if ((held & KEY_X) && page == Resources)
+          speed = 1000;
+        else if (held & KEY_R)
+          speed = 10;
+      }
+      long long next =
           int(value) + (direction ? direction : 1) * step * 1LL * speed;
-      value =
-          static_cast<std::decay_t<decltype(value)>>(next < minimum   ? maximum
-                                                     : next > maximum ? minimum
-                                                                      : next);
+      if (next < minimum)
+        next = maximum;
+      else if (next > maximum)
+        next = minimum;
+      value = static_cast<std::decay_t<decltype(value)>>(next);
       if (page >= Gameplay)
         dirty = true;
     }
@@ -308,121 +378,133 @@ int Build(int direction = 0, bool accept = false) {
   const Page original = page;
   switch (page) {
   case Prompt:
-    return -1;
+    return TitleAction::None;
   case Main:
     if (row("Start") && accept)
-      action = 0;
+      action = TitleAction::Start;
     if (row("Extra Start", extraUnlocked) && accept)
-      action = 1;
+      action = TitleAction::Extra;
     if (row("Practice Start") && accept)
       Open(PracticeMode);
     if (row("Replay") && accept)
-      action = 4;
+      action = TitleAction::Replay;
     if (row("Score") && accept)
-      action = 5;
+      action = TitleAction::Records;
     if (row("Music Room") && accept)
-      action = 6;
+      action = TitleAction::Music;
     if (row("Option") && accept)
       Open(Options);
-    if (action >= 0)
+    if (action != TitleAction::None)
       customSelection = false;
     return action;
   case PracticeMode:
-    row("Regular Practice");
-    row("Custom Practice");
-    if (accept) {
-      customSelection = cursor == 1;
+    if (row("Regular Practice") && accept) {
+      customSelection = false;
       customExtra = false;
-      action = 3;
+      action = TitleAction::Practice;
+    }
+    if (row("Custom Practice") && accept) {
+      customSelection = true;
+      customExtra = false;
+      resumePracticeSetup = false;
+      customRow = 0;
+      action = TitleAction::Practice;
+    }
+    // The original spell-practice route records attempts and captures.
+    // Custom practice is deliberately non-persistent and is not a substitute.
+    if (row("Spell Practice / Last Word", spellsUnlocked) && accept) {
+      customSelection = false;
+      customExtra = false;
+      action = TitleAction::SpellPractice;
     }
     return action;
   case Custom:
-    if (accept && (cursor < 2 || (cursor == 2 && s.target != Target::Start &&
-                                  s.target != Target::Frame && Count()))) {
-      listKind = cursor == 0   ? ListKind::Stages
-                 : cursor == 1 ? ListKind::Targets
-                               : ListKind::Sections;
-      const int selected = cursor == 0   ? (customExtra ? 0 : s.stage)
-                           : cursor == 1 ? int(s.target)
-                                         : s.section;
+    if (accept && (cursor < 2 || (cursor == 2 && practice.target != Target::Start &&
+                                  practice.target != Target::Frame && Count()) ||
+                   (cursor == 3 && practice.target != Target::Start &&
+                    practice.target != Target::Frame && Count() && Phases() > 1))) {
+      listKind = cursor == 0 ? ListKind::Stages :
+                 cursor == 1 ? ListKind::Targets :
+                 cursor == 2 ? ListKind::Sections : ListKind::Phases;
+      const int selected = cursor == 0 ? (customExtra ? 0 : practice.stage) :
+                           cursor == 1 ? int(practice.target) :
+                           cursor == 2 ? practice.section : practice.phase;
       Open(PracticeList, selected);
-      first = std::max(0, selected - 7);
-      return -1;
+      return TitleAction::None;
     }
     if (row("Stage") && direction) {
-      const unsigned mask = PracticeMask(s.character, s.difficulty);
+      const unsigned mask = PracticeMask(practice.character, practice.difficulty);
       for (int i = 0; i < 9; ++i) {
-        s.stage = Wrap(s.stage + direction, 9);
-        if (mask & (1u << s.stage))
+        practice.stage = Wrap(practice.stage + direction, 9);
+        if (mask & (1u << practice.stage))
           break;
       }
-      s.section = s.phase = 0;
+      practice.section = practice.phase = 0;
     }
-    std::snprintf(rows[count - 1].value, 52, "%s", stages[s.stage]);
+    std::snprintf(rows[count - 1].value, 52, "%s", stages[practice.stage]);
     if (row("Start at") && direction) {
       do {
-        s.target = Target(Wrap(int(s.target) + direction, int(Target::LastWord) + 1));
-      } while (SpellTarget(s.target) &&
+        practice.target = Target(Wrap(int(practice.target) + direction, int(Target::LastWord) + 1));
+      } while (SpellTarget(practice.target) &&
                !SpellPracticeAvailable());
-      s.section = s.phase = 0;
+      practice.section = practice.phase = 0;
     }
-    std::snprintf(rows[count - 1].value, 52, "%s", targets[int(s.target)]);
-    if (s.target == Target::Frame)
-      option("Frame", s.frame, 65535);
-    else if (s.target != Target::Start) {
+    std::snprintf(rows[count - 1].value, 52, "%s", targets[int(practice.target)]);
+    if (practice.target == Target::Frame)
+      option("Frame", practice.frame, 65535);
+    else if (practice.target != Target::Start) {
       const int available = Count();
-      if (available && option("Section", s.section, available - 1)) {
-        s.phase = 0;
-        for (int i = 0; i < available && !SectionAvailable(s.section); ++i)
-          s.section = Wrap(s.section + direction, available);
+      if (available && option("Section", practice.section, available - 1)) {
+        practice.phase = 0;
+        for (int i = 0; i < available && !SectionAvailable(practice.section); ++i)
+          practice.section = Wrap(practice.section + direction, available);
       }
       if (!available)
         row("Section", false);
       auto &label = rows[count - 1].value;
-      if (s.target == Target::Chapter)
-        std::snprintf(label, sizeof label, "%d", s.section + 1);
-      else if (s.target == Target::LastWord || s.target == Target::Spell)
+      if (practice.target == Target::Chapter)
+        std::snprintf(label, sizeof label, "%d", practice.section + 1);
+      else if (practice.target == Target::LastWord || practice.target == Target::Spell)
         std::snprintf(label, sizeof label, "No. %03d",
-                      PracticeSpell(s.section) + 1);
+                      PracticeSpell(practice.section) + 1);
       else
         std::snprintf(label, sizeof label, "%s", SectionName());
       if (available && Phases() > 1) {
-        option("Phase", s.phase, Phases() - 1);
-        std::snprintf(rows[count - 1].value, 52, "%d", s.phase + 1);
+        option("Phase", practice.phase, Phases() - 1);
+        std::snprintf(rows[count - 1].value, 52, "%d", practice.phase + 1);
       }
     }
-    option("Dialogue", s.dialogue, 1, toggle);
+    option("Dialogue", practice.dialogue, 1, toggle);
     if (row("Starting values") && accept)
       Open(Resources);
-    if (row("Start custom run", PracticeAllowed()) &&
-        accept) {
-      askFrames = 1;
-      yes = false;
-    }
-    return -1;
+    if (row("Start custom run", PracticeAllowed()) && accept)
+      practiceConfirmation.Open();
+    return TitleAction::None;
   case PracticeList: {
-    const int length = listKind == ListKind::Stages    ? (customExtra ? 1 : 8)
-                       : listKind == ListKind::Targets ? 8
-                                                       : Count();
+    const int length = listKind == ListKind::Stages ? (customExtra ? 1 : 8) :
+                       listKind == ListKind::Targets ? 8 :
+                       listKind == ListKind::Phases ? Phases() : Count();
     for (int i = 0; i < std::min(64, length); ++i) {
       if (listKind == ListKind::Stages)
         std::snprintf(listLabels[i], 52, "Stage %s",
                       stages[customExtra ? 8 : i]);
       else if (listKind == ListKind::Targets)
         std::snprintf(listLabels[i], 52, "%s", targets[i]);
-      else if (s.target == Target::Chapter)
+      else if (listKind == ListKind::Phases)
+        std::snprintf(listLabels[i], 52, "Phase %d", i + 1);
+      else if (practice.target == Target::Chapter)
         std::snprintf(listLabels[i], 52, "Chapter %d", i + 1);
-      else if (s.target == Target::Spell || s.target == Target::LastWord)
+      else if (practice.target == Target::Spell || practice.target == Target::LastWord)
         std::snprintf(listLabels[i], 52, "%03d", PracticeSpell(i) + 1);
       else {
-        const int saved = s.section;
-        s.section = i;
+        const int saved = practice.section;
+        practice.section = i;
         std::snprintf(listLabels[i], 52, "%s", SectionName());
-        s.section = saved;
+        practice.section = saved;
       }
       bool enabled = true;
       if (listKind == ListKind::Stages)
-        enabled = PracticeMask(s.character, s.difficulty) & (1u << (customExtra ? 8 : i));
+        enabled = PracticeMask(practice.character, practice.difficulty) & (1u << (customExtra ? 8 : i));
       else if (listKind == ListKind::Targets && SpellTarget(Target(i)))
         enabled = SpellPracticeAvailable();
       else if (listKind == ListKind::Sections)
@@ -431,44 +513,48 @@ int Build(int direction = 0, bool accept = false) {
     }
     if (accept && cursor < count && rows[cursor].enabled) {
       if (listKind == ListKind::Stages)
-        s.stage = customExtra ? 8 : cursor;
+        practice.stage = customExtra ? 8 : cursor;
       if (listKind == ListKind::Targets)
-        s.target = Target(cursor);
-      s.section = listKind == ListKind::Sections ? cursor : 0;
-      s.phase = 0;
+        practice.target = Target(cursor);
+      if (listKind == ListKind::Phases) {
+        practice.phase = cursor;
+      } else {
+        practice.section = listKind == ListKind::Sections ? cursor : 0;
+        practice.phase = 0;
+      }
       Back();
     }
-    return -1;
+    return TitleAction::None;
   }
   case Resources:
-    option("Repeat", s.repeat, 1, toggle);
-    option("Stop after section", s.stop, 1, toggle);
-    option("Lives", s.lives, 8);
-    option("Bombs", s.bombs, 8);
-    option("Power", s.power, 128);
-    option("Gauge", s.gauge, 10000, nullptr, -10000);
-    option("Rank", s.rank, 16, nullptr, 8);
-    option("Lock rank", s.lockRank, 1, toggle);
-    option("Score x10", s.score, 999999999);
-    option("Graze", s.graze, INT_MAX);
-    option("Point items", s.points, 9999);
-    option("Stage points", s.stagePoints, 9999);
-    option("Time orbs", s.time, INT_MAX);
-    option("Point value", s.value, 9999990, nullptr, 0, 10);
-    option("Familiars", s.familiar, 2000);
-    option("Night", s.night, 11);
+    option("Repeat", practice.repeat, 1, toggle);
+    option("Stop after section", practice.stop, 1, toggle);
+    option("Lives", practice.lives, 8);
+    option("Bombs", practice.bombs, 8);
+    option("Power", practice.power, 128);
+    option("Gauge", practice.gauge, 10000, nullptr, -10000);
+    option("Rank", practice.rank, 16, nullptr, 8);
+    option("Lock rank", practice.lockRank, 1, toggle);
+    option("Score x10", practice.score, 999999999);
+    option("Graze", practice.graze, INT_MAX);
+    option("Point items", practice.points, 9999);
+    option("Stage points", practice.stagePoints, 9999);
+    option("Time orbs", practice.time, INT_MAX);
+    option("Point value", practice.value, 9999990, nullptr, 0, 10);
+    option("Familiars", practice.familiar, 2000);
+    option("Night", practice.night, 11);
     std::snprintf(rows[count - 1].value, 52, "%02d:%02d",
-                  (11 + s.night / 2) % 12, (s.night % 2) * 30);
+                  (11 + practice.night / 2) % 12, (practice.night % 2) * 30);
     if (row("Reset values") && accept) {
       Setup defaults;
-      defaults.stage = s.stage;
-      defaults.character = s.character;
-      defaults.difficulty = s.difficulty;
-      defaults.target = s.target;
-      defaults.section = s.section;
-      defaults.phase = s.phase;
-      defaults.frame = s.frame;
-      defaults.dialogue = s.dialogue;
+      defaults.stage = practice.stage;
+      defaults.character = practice.character;
+      defaults.difficulty = practice.difficulty;
+      defaults.target = practice.target;
+      defaults.section = practice.section;
+      defaults.phase = practice.phase;
+      defaults.frame = practice.frame;
+      defaults.dialogue = practice.dialogue;
       setup = defaults;
     }
     break;
@@ -482,9 +568,9 @@ int Build(int direction = 0, bool accept = false) {
   case Content: {
     const char *languages[]{"English", "Japanese"};
     const char *sprites[]{"OG", "New"};
-    option("Language", o.japanese, 1, languages);
+    option("Language", settings.japanese, 1, languages);
     if (replacement)
-      option("Player Sprites", o.newSprites, 1, sprites);
+      option("Player Sprites", settings.newSprites, 1, sprites);
     else {
       row("Player Sprites", false);
       std::strcpy(rows[count - 1].value, "OG");
@@ -492,9 +578,9 @@ int Build(int direction = 0, bool accept = false) {
     if (row("Reset Defaults") && accept) {
       options = Settings{};
       options.categories = TouhouCtr::Log::DefaultCategories;
-      c.lives = 2;
-      c.slow_mode = 0;
-      c.sounds = 1;
+      configuration.lives = 2;
+      configuration.slow_mode = 0;
+      configuration.sounds = 1;
       ApplyAudio();
       TouhouCtr::Log::SetCategories(options.categories);
       TouhouCtr::Profiler::SetEnabled(TouhouCtr::Log::ProfilerRequested());
@@ -504,16 +590,17 @@ int Build(int direction = 0, bool accept = false) {
   }
   case Gameplay:
     // TH08 opens the last two life counts at 30 and 60 plays.
-    option("Player", c.lives,
+    option("Player", configuration.lives,
            4 + (app->title.context.play.counts[6].total >= 30) +
                (app->title.context.play.counts[6].total >= 60));
-    std::snprintf(rows[0].value, 52, "%d", c.lives + 1);
-    option("SlowMode", c.slow_mode, 1, toggle);
-    option("Catch Up", o.catchUp, 1, toggle);
+    std::snprintf(rows[0].value, 52, "%d", configuration.lives + 1);
+    option("SlowMode", configuration.slow_mode, 1, toggle);
+    option("Catch Up", settings.catchUp, 1, toggle);
+    option("Gameplay Bug Fixes", settings.gameplayBugFixes, 1, toggle);
     break;
   case Controls:
-    option("Toggle Fire", o.fire, 1, toggle);
-    option("Toggle Focus", o.focus, 1, toggle);
+    option("Toggle Fire", settings.fire, 1, toggle);
+    option("Toggle Focus", settings.focus, 1, toggle);
     if (row("Key Config") && accept)
       Open(Keys);
     break;
@@ -522,57 +609,65 @@ int Build(int direction = 0, bool accept = false) {
       if (row(keyLabels[i]) && accept)
         remap = true;
       std::snprintf(rows[i].value, sizeof rows[i].value, "%s",
-                    remap && cursor == i ? "Press Key" : keyNames[o.keys[i]]);
+                    remap && cursor == i ? "Press Key" : keyNames[settings.keys[i]]);
     }
     break;
   case Display:
-    option("Screen Mode", o.layout, 1, layouts);
-    option("Quick Info", o.info, 3, quickInfo);
-    option("Boss Bar", o.boss, 1, bars);
-    option("FPS Counter", o.fps, 1, toggle);
-    option("Rank Display", o.rank, 1, toggle);
+    option("Screen Mode", settings.layout, 1, layouts);
+    option("Quick Info", settings.info, 3, quickInfo);
+    option("Boss Bar", settings.boss, 1, bars);
+    option("FPS Counter", settings.fps, 1, toggle);
+    option("Rank Display", settings.rank, 1, toggle);
     break;
   case Sound:
-    option("BGM", o.music, o.boost ? 200 : 100, nullptr, 0, 10);
-    option("SFX", o.effects, o.boost ? 200 : 100, nullptr, 0, 10);
-    std::snprintf(rows[0].value, sizeof rows[0].value, "%d%%", o.music);
-    std::snprintf(rows[1].value, sizeof rows[1].value, "%d%%", o.effects);
-    option("Sound Effect", c.sounds, 1, toggle);
-    if (option("Allow 200%", o.boost, 1, toggle) && !o.boost) {
-      o.music = std::min(o.music, 100);
-      o.effects = std::min(o.effects, 100);
+    option("BGM", settings.music, settings.boost ? 200 : 100, nullptr, 0, 10);
+    option("SFX", settings.effects, settings.boost ? 200 : 100, nullptr, 0, 10);
+    std::snprintf(rows[0].value, sizeof rows[0].value, "%d%%", settings.music);
+    std::snprintf(rows[1].value, sizeof rows[1].value, "%d%%", settings.effects);
+    option("Sound Effect", configuration.sounds, 1, toggle);
+    if (option("Allow 200%", settings.boost, 1, toggle) && !settings.boost) {
+      settings.music = std::min(settings.music, 100);
+      settings.effects = std::min(settings.effects, 100);
     }
     if (direction || accept)
       ApplyAudio();
     break;
   case Diagnostics:
-    if (option("Performance", o.performance, 1, toggle))
-      TouhouCtr::Profiler::SetEnabled(o.performance ||
+    if (option("Performance", settings.performance, 1, toggle))
+      TouhouCtr::Profiler::SetEnabled(settings.performance ||
                                       TouhouCtr::Log::ProfilerRequested());
     for (int i = 0; i < 12; ++i) {
-      int value = (o.categories >> i) & 1;
+      int value = (settings.categories >> i) & 1;
       if (option(TouhouCtr::Log::CategoryNames[i], value, 1, toggle)) {
-        o.categories ^= 1 << i;
-        TouhouCtr::Log::SetCategories(o.categories);
+        settings.categories ^= 1 << i;
+        TouhouCtr::Log::SetCategories(settings.categories);
       }
     }
     break;
   }
-  if (original == page && row("Back") && accept)
+  if (original == page && page < Options && row("Back") && accept)
     Back();
   return action;
 }
 
+constexpr int PracticeRows = 8;
+constexpr int PracticeCardTop = 46;
+constexpr int PracticeCardSpacing = 49;
+
+bool PracticePanel(Page view) {
+  return view >= Custom && view <= PracticeList;
+}
+
 int RowY(Page page) {
   if (page == PracticeMode)
-    return 82;
+    return PracticeCardTop;
   if (page >= Custom && page <= PracticeList)
     return 38;
   return page == Main ? 14 : page == Options ? 40 : page == Keys ? 36 : 40;
 }
 int Spacing(Page page) {
   if (page == PracticeMode)
-    return 49;
+    return PracticeCardSpacing;
   if (page >= Custom && page <= PracticeList)
     return 23;
   return page == Main ? 26
@@ -582,28 +677,88 @@ int Spacing(Page page) {
              ? 24
              : 27;
 }
-int Capacity(Page page) {
-  return page == Custom || page == Resources || page == PracticeList
-             ? (240 - RowY(page)) / Spacing(page)
-             : 8;
+int Capacity(Page) {
+  return PracticeRows;
+}
+
+int PracticeFirst(int selected, int rowCount) {
+  return std::clamp(selected - PracticeRows / 2, 0,
+                    std::max(0, rowCount - PracticeRows));
+}
+
+int PracticeRowTop(Page view, int index, int start, int rowCount,
+                   const Row &row) {
+  const bool final = view == Custom &&
+                     std::strcmp(row.label, "Start custom run") == 0;
+  return RowY(view) + (final ? std::min(rowCount - 1, PracticeRows) :
+                                index - start) * Spacing(view) +
+         (final ? 6 : 0);
+}
+
+void FocusPracticeRow() {
+  if (!PracticePanel(page) || !count)
+    return;
+  cursor = std::clamp(cursor, 0, count - 1);
+  for (int index = 0; index < count && !rows[cursor].enabled; ++index)
+    cursor = Wrap(cursor + 1, count);
+  first = PracticeFirst(cursor, count);
 }
 
 constexpr u32 white = 0xffffffff, lavender = Rgba(189, 190, 255, 255),
               green = Rgba(153, 255, 192, 255);
 C3D_Tex *ArtPage(unsigned);
+C3D_Tex *BackgroundSheet(unsigned index);
+C3D_Tex *ButtonSheet(unsigned index);
 #include "MenuLayers.inc"
 
 unsigned artIdleFrames[std::size(artPages)]{};
 bool artAllocationFailed = false;
 
-bool LoadArtPage(unsigned i) {
+bool titleArtPrepared = false;
+
+unsigned buttonAge[std::size(buttonSheets)]{};
+
+C3D_Tex *ButtonSheet(unsigned index) {
+  auto &sheet = buttonSheets[index];
+  buttonAge[index] = 0;
+  if (sheet.data)
+    return &sheet;
+  while (!C3D_TexInit(&sheet, 1024, 256, GPU_RGBA8)) {
+    if (!ReleaseIdleArtPage()) {
+      artAllocationFailed = true;
+      return nullptr;
+    }
+  }
+  const auto &page = Buttons::pages[index];
+  uLongf bytes = sheet.size;
+  if (uncompress(static_cast<Bytef *>(sheet.data), &bytes, page.data, page.size) != Z_OK ||
+      bytes != sheet.size) {
+    C3D_TexDelete(&sheet);
+    sheet = {};
+    artAllocationFailed = true;
+    return nullptr;
+  }
+  C3D_TexFlush(&sheet);
+  C3D_TexSetFilter(&sheet, GPU_LINEAR, GPU_LINEAR);
+  return &sheet;
+}
+
+bool LoadArtPage(unsigned i, bool required) {
   auto &tex=artPages[i];
   if(tex.data) return true;
   const auto &pageData=UiArt::pixels[i];
-  uLongf bytes=1024*1024*sizeof(u16);
-  if(!C3D_TexInit(&tex,1024,1024,GPU_RGBA4)) return false;
+  uLongf bytes=UiArt::pageSize * UiArt::pageSize * sizeof(u16);
+  while (!C3D_TexInit(&tex, UiArt::pageSize, UiArt::pageSize, GPU_RGBA4)) {
+    if (!required)
+      return false;
+    if (ReleaseIdleArtPage())
+      continue;
+    TouhouCtr::Log::Error("UI page %u allocation failed, linear free %lu KiB", i,
+                          static_cast<unsigned long>(linearSpaceFree() / 1024));
+    return false;
+  }
   if(uncompress(static_cast<Bytef *>(tex.data), &bytes, pageData.data, pageData.size)!=Z_OK ||
-     bytes!=1024*1024*sizeof(u16)) {
+     bytes!=UiArt::pageSize * UiArt::pageSize * sizeof(u16)) {
     C3D_TexDelete(&tex);tex={};return false;
   }
   C3D_TexFlush(&tex);
@@ -611,8 +766,20 @@ bool LoadArtPage(unsigned i) {
   return true;
 }
 
+void PreloadSelectionArt() {
+  // A cache miss can be serviced on demand. Never evict visible art for a preload.
+  for (unsigned page : UiArt::selectionPages) {
+    if (artPages[page].data)
+      continue;
+    if (!LoadArtPage(page, false))
+      break;
+    artIdleFrames[page] = 1;
+  }
+  titleArtPrepared = true;
+}
+
 C3D_Tex *ArtPage(unsigned i) {
-  if(i>=std::size(artPages) || !LoadArtPage(i)) {
+  if(i>=std::size(artPages) || !LoadArtPage(i, true)) {
     artAllocationFailed=true;
     return nullptr;
   }
@@ -661,6 +828,24 @@ void Text(float x, float y, const char *value, float scale, u32 color = white,
     x += widths[index] * horizontal;
   }
 }
+// Match the active practice typeface's natural width, including localized text.
+float PracticeValueWidth(const char *value) {
+  if (options.japanese) {
+    const auto it = std::lower_bound(std::begin(labels), std::end(labels), value,
+        [](const auto &label, const char *key) { return std::strcmp(label.text, key) < 0; });
+    if (it != std::end(labels) && !std::strcmp(it->text, value)) {
+      float width = 0;
+      for (const auto *glyph = it->glyphs; *glyph != 65535; ++glyph)
+        width += widths[*glyph] * setupButtonSize;
+      return width;
+    }
+  }
+  float units = 0;
+  for (const auto *character = value; *character; ++character)
+    units += GlyphAdvance(static_cast<unsigned char>(*character));
+  return units * std::max(captionSize, std::round(setupButtonSize * 21)) / 16;
+}
+
 #include "PauseScreen.inc"
 #include "Records.inc"
 #include "ReplayScreen.inc"
@@ -686,10 +871,13 @@ bool DrawButton(const char *name, float x, float y, float heightScale,
   const Tex3DS_SubTexture sub{u16(label->w),
                               56,
                               label->x / 1024.f,
-                              1 - label->y / 1024.f,
+                              1 - label->y / 256.f,
                               (label->x + label->w) / 1024.f,
-                              1 - (label->y + 56) / 1024.f};
-  Screen::Image({&buttonSheet, &sub}, x - (origin + pad) * sx,
+                              1 - (label->y + 56) / 256.f};
+  auto *sheet = ButtonSheet(label->page);
+  if (!sheet)
+    return false;
+  Screen::Image({sheet, &sub}, x - (origin + pad) * sx,
                 y - (top + pad) * heightScale, Rgba(shade, shade, shade, alpha),
                 sx, heightScale);
   return true;
@@ -737,8 +925,19 @@ static void DrawPanel(Render &renderer, const Panel &panel, int slide,
          160 + slide, 1 + panelY, .75f, opacity, true);
     for (int i = 0; i < 2; ++i)
       Tile(Art::pick_modeCardList[variant + i], 160 + slide,
-           82 + 49 * i + panelY, 1,
+           RowY(PracticeMode) + Spacing(PracticeMode) * i + panelY, 1,
            panel.cursor == i ? opacity : opacity * 63 / 100, true);
+    const int y = RowY(PracticeMode) + 2 * Spacing(PracticeMode) + panelY;
+    const auto &spell = panel.rows[2];
+    const bool selected = panel.cursor == 2 && spell.enabled;
+    const auto alpha = spell.enabled ? (selected ? opacity : opacity * 63 / 100)
+                                    : opacity / 3;
+    // Use the existing menu font and colors rather than adding another atlas.
+    Screen::Solid(20 + slide, y, 0, 280, 44, Rgba(21, 10, 37, alpha * 3 / 4));
+    Screen::Solid(20 + slide, y, 0, 280, 1, Rgba(226, 152, 175, alpha));
+    Screen::Solid(20 + slide, y + 43, 0, 280, 1, Rgba(226, 152, 175, alpha));
+    Text(160 + slide, y + 10, spell.label, compactButtonSize,
+         selected ? Rgba(255, 235, 151, alpha) : Rgba(255, 250, 255, alpha), 1, 260);
     return;
   }
   const auto view = panel.page;
@@ -752,6 +951,7 @@ static void DrawPanel(Render &renderer, const Panel &panel, int slide,
         view != PracticeList                         ? titles[view]
         : listKind == ListKind::Stages               ? "Stage"
         : listKind == ListKind::Targets              ? "Start at"
+        : listKind == ListKind::Phases               ? "Phase"
         : Practice::setup.target == Target::LastWord ? "Last Word"
         : Practice::setup.target == Target::Spell    ? "Spell Card"
                                                      : "Section";
@@ -769,7 +969,7 @@ static void DrawPanel(Render &renderer, const Panel &panel, int slide,
     if (practicePanel) {
       const auto &item = panel.rows[i];
       const bool final = std::strcmp(item.label, "Start custom run") == 0;
-      const int y = start + (i - first) * spacing + (final ? 6 : 0) -
+      const int y = PracticeRowTop(view, i, first, panel.count, item) -
                     int(selected) + panelY;
       const auto color = disabled ? Rgba(255, 250, 255, opacity / 3)
                                   : selected ? Rgba(255, 235, 151, opacity)
@@ -777,10 +977,13 @@ static void DrawPanel(Render &renderer, const Panel &panel, int slide,
       if (final)
         Screen::Solid(28 + slide, y - 4, 0, 264, 1,
                       Rgba(226, 152, 175, opacity * 140 / 255));
+      const float valueWidth = item.value[0] ?
+          std::min(PracticeValueWidth(item.value),
+                   std::strlen(item.value) > 12 ? 196.f : 150.f) : 0;
       Text((final ? 160 : 26) + slide, y + 1, item.label, setupButtonSize,
-           color, final ? 1 : 0, item.value[0] ? 142 : 272);
+           color, final ? 1 : 0, valueWidth ? 300 - 26 - valueWidth - 12 : 280);
       if (item.value[0])
-        Text(300 + slide, y + 1, item.value, setupButtonSize, color, 2, 132);
+        Text(300 + slide, y + 1, item.value, setupButtonSize, color, 2, valueWidth);
       if (view == PracticeList && listKind == ListKind::Sections &&
           (Practice::setup.target == Target::Spell ||
            Practice::setup.target == Target::LastWord)) {
@@ -791,7 +994,7 @@ static void DrawPanel(Render &renderer, const Panel &panel, int slide,
       }
       continue;
     }
-    const unsigned alpha = selected ? opacity : opacity * 8 / 15;
+    const unsigned alpha = disabled ? opacity / 4 : selected ? opacity : opacity * 8 / 15;
     const int offset = selected ? -2 : 0;
     const int y = start + (i - first) * spacing + offset + panelY;
     const int rowX = slide;
@@ -846,7 +1049,8 @@ void PresentMenu(Render &renderer) {
   }
   if (transitioning) {
     const float t = float(age) / MenuFrames;
-    const float progress = t * t * (3 - 2 * t);
+    const float progress = PracticePanel(page) && PracticePanel(previous.page)
+                               ? SlideProgress(age) : t * t * (3 - 2 * t);
     const int distance = current.page < previous.page ? 320 : -320;
     const int slide = int(distance * progress);
     DrawPanel(renderer, previous, slide, unsigned(255 * (1 - progress)),
@@ -861,6 +1065,27 @@ void PresentMenu(Render &renderer) {
   DrawPanel(renderer, current, 0, 255, entrance);
 }
 
+unsigned backgroundAge[2]{};
+
+C3D_Tex *BackgroundSheet(unsigned index) {
+  auto &sheet = backgrounds[index];
+  backgroundAge[index] = 0;
+  if (sheet.data)
+    return &sheet;
+  while (!C3D_TexInit(&sheet, 1024, 256, GPU_RGBA8)) {
+    if (!ReleaseIdleArtPage()) {
+      artAllocationFailed = true;
+      return nullptr;
+    }
+  }
+  // Each pair occupies 240 rows aligned to 8-row PICA tiles.
+  const auto *source = backgroundPixels + index * 240 * 1024;
+  std::memcpy(sheet.data, source, sheet.size);
+  C3D_TexFlush(&sheet);
+  C3D_TexSetFilter(&sheet, GPU_NEAREST, GPU_NEAREST);
+  return &sheet;
+}
+
 void Background(int index) {
   if (!app)
     return;
@@ -868,14 +1093,11 @@ void Background(int index) {
                                      page == Resources || page == PracticeList);
   if (index < 0)
     index = selection ? 1 : 0;
-  const int x = index % 2 * 320, y = index / 2 * 240;
-  const Tex3DS_SubTexture sub{320,
-                              240,
-                              x / 1024.f,
-                              1 - y / 512.f,
-                              (x + 320) / 1024.f,
-                              1 - (y + 240) / 512.f};
-  Screen::Image({&backgrounds, &sub}, 0, 0, white, 1, 1);
+  const int x = index % 2 * 320;
+  const Tex3DS_SubTexture sub{320, 240, x / 1024.f, 1.f,
+                              (x + 320) / 1024.f, 1.f - 240.f / 256};
+  if (auto *sheet = BackgroundSheet(index / 2))
+    Screen::Image({sheet, &sub}, 0, 0, white, 1, 1);
 }
 } // namespace
 float TimerCenterY() {
@@ -958,21 +1180,74 @@ bool DrawSpellName(th08::AnmVm &vm, unsigned number, float &width) {
   return true;
 }
 
-bool TrimIdleArtPages() {
-  if(!app || !app->in_game() || visible) return false;
-  bool changed=false;
-  for(unsigned i=0;i<std::size(artPages);++i) {
-    // Keep gameplay HUD, text and both pause languages immediately available.
-    bool keep=i==UiArt::h0.page;
-    for(const auto &tile:UiArt::pauseJaList) keep |= i==unsigned(tile.page);
-    for(const auto &tile:UiArt::pauseUsList) keep |= i==unsigned(tile.page);
-    if(keep || !artPages[i].data || ++artIdleFrames[i]<120) continue;
-    C3D_TexDelete(&artPages[i]);artPages[i]={};
-    artIdleFrames[i]=0;
-    TouhouCtr::Log::Texture("retire idle UI art page=%u, linear=%lu KiB",i,
-                           static_cast<unsigned long>(linearSpaceFree()/1024));
-    changed=true;
+static void ReleaseArtPage(unsigned i) {
+  C3D_TexDelete(&artPages[i]);
+  artPages[i] = {};
+  artIdleFrames[i] = 0;
+}
+
+static Render *activeRenderer = nullptr;
+
+bool ReleaseIdleArtPage() {
+  // ArtPage resets the age before handing a sheet to any draw, including
+  // retained menu quads. Zero-age pages may still be referenced by the GPU.
+  unsigned oldest = std::size(artPages);
+  for (unsigned i = 0; i < std::size(artPages); ++i) {
+    if (!artPages[i].data || !artIdleFrames[i])
+      continue;
+    if (oldest == std::size(artPages) || artIdleFrames[i] > artIdleFrames[oldest])
+      oldest = i;
   }
+  if (oldest == std::size(artPages))
+    return activeRenderer && activeRenderer->ReleaseIdleTexture();
+  ReleaseArtPage(oldest);
+  return true;
+}
+
+bool TrimIdleArtPages(Render &renderer) {
+  activeRenderer = &renderer;
+  if (!app)
+    return false;
+  // FrameBegin has finished the preceding GPU reads.
+  const bool title = app->supervisor.state.active == int(th08::Scene::Title);
+  bool changed = false;
+  for (unsigned i = 0; i < std::size(buttonSheets); ++i) {
+    if (title && i == 0)
+      continue;
+    if (buttonSheets[i].data && ++buttonAge[i] >= 2) {
+      C3D_TexDelete(&buttonSheets[i]);
+      buttonSheets[i] = {};
+      changed = true;
+    }
+  }
+  for (unsigned i = 0; i < std::size(backgrounds); ++i) {
+    if (title && i == 0)
+      continue;
+    if (backgrounds[i].data && ++backgroundAge[i] >= 2) {
+      C3D_TexDelete(&backgrounds[i]);
+      backgrounds[i] = {};
+      changed = true;
+    }
+  }
+  for (unsigned i = 0; i < std::size(artPages); ++i) {
+    if (!artPages[i].data)
+      continue;
+    const bool selection = std::find(std::begin(UiArt::selectionPages),
+                                     std::end(UiArt::selectionPages), i)
+                           != std::end(UiArt::selectionPages);
+    if (artIdleFrames[i] < 120)
+      ++artIdleFrames[i];
+    if (title && selection)
+      continue;
+    if (artIdleFrames[i] < (app->in_game() && !selection ? 120u : 2u))
+      continue;
+    ReleaseArtPage(i);
+    changed = true;
+  }
+  if (!title)
+    titleArtPrepared = false;
+  else if (!titleArtPrepared)
+    PreloadSelectionArt();
   return changed;
 }
 bool ArtAllocationFailed() { return artAllocationFailed; }
@@ -982,8 +1257,7 @@ bool InitializeUpdater(const char *launchPath) {
     PanelLabel(Options, x, y, "Check for Updates", compactButtonSize, opacity, 0, 280);
   };
   menu.version = [](const char *, float slide, unsigned opacity) {
-    DrawButton("version", 310 + slide, 217, compactButtonSize / buttonSize,
-               opacity, 2, 150);
+    DrawButton("version", int(310 + slide), 217, 1.f, opacity, 2, 320, 255, 10, 8);
   };
   return Bunbunmaru::Initialize(launchPath, menu);
 }
@@ -995,53 +1269,52 @@ bool InitFont() {
   std::memcpy(atlas.data, pixels, sizeof pixels);
   C3D_TexFlush(&atlas);
   C3D_TexSetFilter(&atlas, GPU_LINEAR, GPU_LINEAR);
-  if (!C3D_TexInit(&backgrounds, 1024, 512, GPU_RGBA8)) {
-    C3D_TexDelete(&atlas);
-    return false;
-  }
-  std::memcpy(backgrounds.data, backgroundPixels, sizeof backgroundPixels);
-  C3D_TexFlush(&backgrounds);
-  C3D_TexSetFilter(&backgrounds, GPU_NEAREST, GPU_NEAREST);
-  // Menu and gameplay pages are loaded through ArtPage on first use.
-  uLongf bytes = 1024 * 1024 * sizeof(u32);
-  const bool allocated = C3D_TexInit(&buttonSheet, 1024, 1024, GPU_RGBA8);
-  if (!allocated ||
-      uncompress(static_cast<Bytef *>(buttonSheet.data), &bytes,
-                 Buttons::pixels, sizeof Buttons::pixels) != Z_OK ||
-      bytes != 1024 * 1024 * sizeof(u32)) {
-    if (allocated)
-      C3D_TexDelete(&buttonSheet);
-    C3D_TexDelete(&backgrounds);
-    C3D_TexDelete(&atlas);
-    return false;
-  }
-  C3D_TexFlush(&buttonSheet);
-  C3D_TexSetFilter(&buttonSheet, GPU_LINEAR, GPU_LINEAR);
   if (!C3D_TexInit(&BossBar::artwork, 32, 32, GPU_RGBA8)) {
-    C3D_TexDelete(&buttonSheet);
-    C3D_TexDelete(&backgrounds);
     C3D_TexDelete(&atlas);
     return false;
   }
   if (!C3D_TexInit(&BossBar::spellHud, 512, 64, GPU_RGBA8)) {
     C3D_TexDelete(&BossBar::artwork);
-    C3D_TexDelete(&buttonSheet);
-    C3D_TexDelete(&backgrounds);
     C3D_TexDelete(&atlas);
     return false;
   }
+  if (!C3D_TexInit(&hudMaterial, 512, 32, GPU_RGBA8)) {
+    C3D_TexDelete(&BossBar::spellHud);
+    C3D_TexDelete(&BossBar::artwork);
+    C3D_TexDelete(&atlas);
+    return false;
+  }
+  std::memcpy(hudMaterial.data, UiArt::hudMaterial, sizeof UiArt::hudMaterial);
+  C3D_TexFlush(&hudMaterial);
+  C3D_TexSetFilter(&hudMaterial, GPU_NEAREST, GPU_NEAREST);
   BossBar::Init();
   ready = true;
+  if (!ButtonSheet(0) || !BackgroundSheet(0)) {
+    FreeFont();
+    return false;
+  }
+  // Keep the evictable sheets together after all fixed renderer allocations.
+  PreloadSelectionArt();
   return true;
 }
 void FreeFont() {
+  activeRenderer = nullptr;
   if (ready) {
+    C3D_TexDelete(&hudMaterial);
     C3D_TexDelete(&BossBar::artwork);
     C3D_TexDelete(&BossBar::spellHud);
-    C3D_TexDelete(&buttonSheet);
+    for (auto &sheet : buttonSheets) {
+      if (sheet.data)
+        C3D_TexDelete(&sheet);
+      sheet = {};
+    }
+    for (auto &sheet : backgrounds) {
+      if (sheet.data)
+        C3D_TexDelete(&sheet);
+      sheet = {};
+    }
     for (auto &tex : artPages)
       if(tex.data){ C3D_TexDelete(&tex);tex={}; }
-    C3D_TexDelete(&backgrounds);
     C3D_TexDelete(&atlas);
   }
   ready = false;
@@ -1052,14 +1325,18 @@ void Init(th08::GameApplication &game, Assets &assets, Audio &audio) {
   mixer = &audio;
   const auto bytes = assets.Read("menu.cfg");
   Settings saved{};
-  if (bytes.size() == sizeof saved)
-    std::memcpy(&saved, bytes.data(), sizeof saved);
-  if (bytes.size() == sizeof saved && (saved.version == 1 || saved.version == 2) &&
+  const bool settingsSize = bytes.size() == sizeof saved ||
+                            bytes.size() == offsetof(Settings, gameplayBugFixes);
+  if (settingsSize)
+    std::memcpy(&saved, bytes.data(), bytes.size());
+  if (settingsSize && (saved.version == 1 || saved.version == 2) &&
       unsigned(saved.layout) < 3 && unsigned(saved.music) <= 200 &&
       unsigned(saved.effects) <= 200 &&
       std::all_of(saved.keys, saved.keys + 5,
                   [](int k) { return unsigned(k) < 7; })) {
     options = saved;
+    if (bytes.size() != sizeof saved)
+      dirty = true;
     if (saved.version == 1) {
       options.version = 2;
       options.info = saved.info ? 0 : 3;
@@ -1073,7 +1350,7 @@ void Init(th08::GameApplication &game, Assets &assets, Audio &audio) {
     for (int *flag :
          {&options.catchUp, &options.fire, &options.focus,
           &options.boss, &options.fps,
-          &options.rank, &options.boost, &options.performance})
+          &options.rank, &options.boost, &options.performance, &options.gameplayBugFixes})
       *flag = !!*flag;
   } else {
     const auto old = assets.Read("catchup.cfg");
@@ -1083,6 +1360,12 @@ void Init(th08::GameApplication &game, Assets &assets, Audio &audio) {
     options.effects =
         std::clamp<int>(game.session.display_config.sound_volume, 0, 100);
     options.categories = TouhouCtr::Log::DefaultCategories;
+  }
+  const auto plays = game.title.context.play.counts[6].total;
+  const unsigned maximum = 4 + (plays >= 30) + (plays >= 60);
+  if (game.session.display_config.lives > maximum) {
+    game.session.display_config.lives = 2;
+    dirty = true;
   }
   options.japanese = !!options.japanese;
   replacement = true;
@@ -1116,6 +1399,11 @@ void Scan(Render &renderer) {
   const bool blocked = Bunbunmaru::Active() || MotionBlocksInput();
   if (blocked) pressed = held = 0;
   selectionInput = blocked ? 0 : -1;
+  if (returnToPracticeShot) {
+    ReturnToPracticeShot();
+    pressed = held = 0;
+    selectionInput = 0;
+  }
   UpdateMusicScreen();
   UpdateSelection();
   ReplayInput();
@@ -1219,7 +1507,6 @@ int StartMenu(bool extra, bool spells) {
   extraUnlocked = extra;
   spellsUnlocked = spells;
   ++age;
-  ++titleTicks;
   if (Bunbunmaru::Active()) {
     Bunbunmaru::Input();
     armed = false;
@@ -1242,32 +1529,41 @@ int StartMenu(bool extra, bool spells) {
     return -1;
   }
   Build();
+  FocusPracticeRow();
   if (age < delay || !armed)
     return page == Main ? -1 : -2;
-  if (page == Custom && askFrames) {
-    if (++askFrames < 9)
+  if (page == Custom && practiceConfirmation.Active()) {
+    // Touch is accepted only after the opening lock has already elapsed.
+    const bool touchReady = practiceConfirmation.Ready();
+    const auto completion = practiceConfirmation.Advance();
+    if (completion == PracticeConfirmation::Completion::Accepted &&
+        PracticeAllowed()) {
+      visible = transitioning = armed = false;
+      customRow = cursor;
+      return 9;
+    }
+    if (!practiceConfirmation.Ready())
       return -2;
-    if (pressed & (KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT)) {
-      yes = !yes;
+
+    const bool back = pressed & (KEY_START | KEY_B);
+    bool accept = pressed & KEY_A;
+    if (!back && (pressed & (KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT))) {
+      practiceConfirmation.yes = !practiceConfirmation.yes;
       mixer->Sound(12, 0, 0, false);
     }
-    bool accept = pressed & KEY_A;
-    if (pressed & KEY_TOUCH) {
+    if (!back && touchReady && (pressed & KEY_TOUCH)) {
       touchPosition point{};
       hidTouchRead(&point);
-      if (point.py >= 114 && point.py < 160) {
-        yes = point.px < 160;
+      if (point.py >= 112 && point.py <= 158 &&
+          point.px >= 40 && point.px <= 280) {
+        practiceConfirmation.yes = point.px < 160;
         accept = true;
       }
     }
-    if (accept || (pressed & (KEY_START | KEY_B))) {
-      askFrames = 0;
-      mixer->Sound(accept && yes ? 10 : 11, 0, 0, false);
-      if (accept && yes && PracticeAllowed()) {
-        visible = transitioning = armed = false;
-        customRow = cursor;
-        return 9;
-      }
+    if (back || accept) {
+      const bool confirmed = !back && practiceConfirmation.yes && PracticeAllowed();
+      practiceConfirmation.Close(confirmed);
+      mixer->Sound(confirmed ? 10 : 11, 0, 0, false);
     }
     return -2;
   }
@@ -1314,49 +1610,96 @@ int StartMenu(bool extra, bool spells) {
   if (pressed & KEY_TOUCH) {
     touchPosition touch{};
     hidTouchRead(&touch);
-    if (touch.px >= 288 && touch.py < 32 && first > 0) {
-      cursor = first - 1;
-      --first;
+    const int arrowX = PracticePanel(page) ? 300 : 288;
+    if (touch.px >= arrowX && touch.py < 32 && first > 0) {
+      if (PracticePanel(page)) {
+        for (int index = first - 1; index >= 0; --index)
+          if (rows[index].enabled) {
+            cursor = index;
+            FocusPracticeRow();
+            mixer->Sound(12, 0, 0, false);
+            break;
+          }
+      } else {
+        cursor = first - 1;
+        --first;
+      }
       return -2;
     }
-    if (touch.px >= 288 && touch.py >= 212 && first + Capacity(page) < count) {
-      cursor = first + Capacity(page);
-      ++first;
+    if (touch.px >= arrowX && touch.py >= 212 && first + Capacity(page) < count) {
+      if (PracticePanel(page)) {
+        for (int index = first + Capacity(page); index < count; ++index)
+          if (rows[index].enabled) {
+            cursor = index;
+            FocusPracticeRow();
+            mixer->Sound(12, 0, 0, false);
+            break;
+          }
+      } else {
+        cursor = first + Capacity(page);
+        ++first;
+      }
       return -2;
     }
-    if (page == PracticeMode && (touch.px < 20 || touch.px >= 300))
-      return -2;
-    int y = int(touch.py) - RowY(page) + (page == PracticeMode ? 0 : 4);
-    int index = first + y / Spacing(page);
-    if (y >= 0 && index < count && index < first + Capacity(page) &&
-        rows[index].enabled) {
-      cursor = index;
-      if (page == Main)
-        touchDelay = 4;
-      else if (rows[index].value[0] && page != Keys && page != Custom)
-        direction = touch.px < 160 ? -1 : 1;
-      else
-        accept = true;
+    if (page == PracticeMode || PracticePanel(page)) {
+      if (touch.px < 20 || touch.px >= 300)
+        return -2;
+      for (int index = first; index < std::min(count, first + Capacity(page)); ++index) {
+        const int top = page == PracticeMode ? RowY(page) + Spacing(page) * index :
+            PracticeRowTop(page, index, first, count, rows[index]) - 4;
+        if (touch.py < top || touch.py >= top + Spacing(page))
+          continue;
+        if (!rows[index].enabled)
+          return -2;
+        if (cursor != index) {
+          cursor = index;
+          accept = false;
+          direction = 0;
+          mixer->Sound(12, 0, 0, false);
+        } else if (page != PracticeMode && page != PracticeList &&
+                   rows[index].value[0] && touch.px >= 160) {
+          direction = 1;
+        } else {
+          accept = true;
+        }
+        break;
+      }
+    } else {
+      int y = int(touch.py) - RowY(page) + 4;
+      int index = first + y / Spacing(page);
+      if (y >= 0 && index < count && index < first + Capacity(page) &&
+          rows[index].enabled) {
+        cursor = index;
+        if (page == Main)
+          touchDelay = 4;
+        else if (rows[index].value[0] && page != Keys)
+          direction = touch.px < 160 ? -1 : 1;
+        else
+          accept = true;
+      }
     }
   }
   if (touchDelay && !--touchDelay)
     accept = true;
-  int action = Build(direction, accept);
-  if (action >= 0) {
+  const TitleAction action = Build(direction, accept);
+  if (action != TitleAction::None) {
     visible = transitioning = false;
     armed = false;
     age = 0;
     delay = 13;
-    return action;
+    return static_cast<int>(action);
   }
   if (accept || direction)
     mixer->Sound(accept ? 10 : 12, 0, 0, false);
   if (!age)
     Build();
-  first = count <= Capacity(page)
-              ? 0
-              : std::clamp(first, std::max(0, cursor - Capacity(page) + 1),
-                           std::min(cursor, count - Capacity(page)));
+  if (PracticePanel(page))
+    FocusPracticeRow();
+  else
+    first = count <= Capacity(page)
+                ? 0
+                : std::clamp(first, std::max(0, cursor - Capacity(page) + 1),
+                             std::min(cursor, count - Capacity(page)));
   return page == Main ? -1 : -2;
 }
 void Record(int row, int spell, int shot, const th08::SpellRecord &r) {
@@ -1374,8 +1717,15 @@ void Record(int row, int spell, int shot, const th08::SpellRecord &r) {
                   r.practice.max_bonus[shot]};
 }
 
+bool SelectionVisible() {
+  return CurrentPick() != Pick::None;
+}
+
+bool GameplayVisible() {
+  return app && app->in_game() && !app->loading_game();
+}
 bool FieldLayout() {
-  return app && app->in_game() && options.layout == 0 && !app->loading_game();
+  return GameplayVisible() && options.layout == 0;
 }
 static void PaintTop(Render &renderer) {
   if (DrawResults(true) || DrawRecords(true) || DrawReplay(true) ||
@@ -1393,6 +1743,8 @@ static void PaintTop(Render &renderer) {
     Tile(Art::pick_titleList[setup.difficulty + (options.japanese ? 5 : 0)], 88,
          5, .64f, 255, true);
     Profile(setup.character, 88, 210, .65f);
+    if (Screen::layer)
+      scoreStart = Screen::layer->size();
     char value[64];
     std::snprintf(value, sizeof value, "Stage %s", stages[setup.stage]);
     Text(272, 55, value, compactButtonSize, white, 1, 213);
@@ -1400,7 +1752,9 @@ static void PaintTop(Render &renderer) {
     if (setup.target == Target::Frame)
       std::snprintf(value, sizeof value, "Frame %d", setup.frame);
     else if (setup.target == Target::Chapter)
-      std::snprintf(value, sizeof value, "Chapter %d", setup.section + 1);
+      std::snprintf(value, sizeof value, "Chapter %d",
+                    (page == PracticeList && listKind == ListKind::Sections ?
+                         cursor : setup.section) + 1);
     else if (setup.target == Target::LastWord ||
              setup.target == Target::Spell) {
       const int id =
@@ -1411,7 +1765,9 @@ static void PaintTop(Render &renderer) {
         Tile(SpellTitle(id), 282, 119, .72f, 255, true);
       value[0] = 0;
     } else if (setup.target != Target::Start)
-      std::snprintf(value, sizeof value, "%s", SectionName());
+      std::snprintf(value, sizeof value, "%s",
+                    page == PracticeList && listKind == ListKind::Sections &&
+                    cursor >= 0 && cursor < count ? rows[cursor].label : SectionName());
     else
       value[0] = 0;
     Text(282, 120, value, 13.f / 21, gold, 1, 220);
@@ -1421,6 +1777,11 @@ static void PaintTop(Render &renderer) {
     const int index = (options.japanese ? 2 : 0) + std::clamp(cursor, 0, 1);
     Tile(Art::selection, 0, 0);
     Screen::Solid(0, 0, 0, 400, 240, Rgba(9, 4, 28, 89));
+    if (cursor == 2) {
+      Text(200, 28, "Spell Practice / Last Word", 24.f / 21, gold, 1, 372);
+      Text(200, 107, "Recorded attempts", 18.f / 21, white, 1, 340);
+      return;
+    }
     Tile(Art::pick_modeTitleList[index], 200, 5, 1, 255, true);
     Tile(Art::pick_modeDescList[index], 200, 107, 1, 255, true);
     Tile(Art::pick_noteList[index], 200, 143, .8f, 255, true);
@@ -1496,16 +1857,17 @@ static void PaintBottom(Render &renderer) {
     drawingPanel = true;
     PresentMenu(renderer);
     drawingPanel = false;
-    if (page == Custom && askFrames)
-      DrawConfirmation();
+    if (page == Custom && practiceConfirmation.Active())
+      DrawConfirmation(practiceConfirmation.Opacity(), practiceConfirmation.yes);
     return;
   }
   if (app->in_game()) {
     auto &n = app->session.numbers;
-    Pattern(0, 320);
-    Screen::Solid(0, 0, 0, 320, 240, Rgba(17, 9, 27, 173));
+    DrawHudMaterial(40, 240, 0, 320);
+    if (options.layout != 0)
+      Screen::Solid(0, 0, 0, 320, 240, Rgba(17, 9, 27, 173));
     if (options.layout == 0) {
-      Tile(Crop(Art::h0, 128, 0, 128, 256), 211, 7, .8f, 140);
+      Tile(Crop(Art::h0, 128, 0, 128, 256), 211, (240 - 256 * .8f) / 2, .8f, 140);
       Divider(4, 71, 255, 219);
       Divider(4, 148, 255, 219);
       for (int i = 0; i < 2; ++i) {
@@ -1514,10 +1876,9 @@ static void PaintBottom(Render &renderer) {
           Tile(Crop(Art::h0, 0, 80 + 16 * (id - 2), 64, 16), x, top);
         };
         row(3 - i, y);
-        const auto score = unsigned(n.score) * 10u + n.retries;
-        const auto best = std::max(score, unsigned(n.high_score) * 10u +
-                                              n.high_score_retries);
-        std::snprintf(text, sizeof text, "%09u", i ? best : score);
+        const auto score = ScoreDisplay::Value(n.score, n.retries);
+        const auto best = std::max(score, ScoreDisplay::Value(n.high_score, n.high_score_retries));
+        std::snprintf(text, sizeof text, "%09llu", i ? best : score);
         AsciiText(210, y + 8, text, 15, white, 2, 129);
         const int resources = 80 + i * 22;
         row(4 + i, resources);
@@ -1539,10 +1900,13 @@ static void PaintBottom(Render &renderer) {
           Label(power ? 81 + half : 210 - half, top, text, 14);
         };
         number(i ? n.graze : int(n.power), stat + 8, !i);
-        row(8 + i, i ? 197 : 175);
-        number(i ? n.time_orbs : n.points, i ? 205 : 183, false);
+        const int statY = options.info == 3 ? 172 + i * 17 : 175 + i * 22;
+        row(8 + i, statY);
+        number(i ? n.time_orbs : n.points, statY + 8, false);
       }
-      Gauge(renderer, 15, 214, 196, n.gauge);
+      if (options.info == 3)
+        Gauge(renderer, options.rank ? 64 : 30, 220, options.rank ? 144 : 164, n.gauge,
+              GaugePlacement::Bottom);
     }
     if (DrawPause(false))
       return;

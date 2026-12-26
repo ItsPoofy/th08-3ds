@@ -37,11 +37,9 @@ bool StageTextureNeedsReadAhead(std::string_view prepared) {
         "textures/832088d0456de929", // stg5enm.anm, texture 0
         "textures/7430537e817a105c", // face_st05.anm, texture 2
     };
-    for(const auto token:candidates)
-        if(prepared.starts_with(token)){
-            const auto suffix=prepared.substr(token.size());
-            return suffix==".p8t" || suffix=="s.p8t";
-        }
+    if (std::any_of(std::begin(candidates), std::end(candidates),
+                    [&](auto token) { return MatchesPreparedTexture(prepared, token); }))
+        return true;
     return IsSupplementalReadAhead(prepared)||IsSpellReadAhead(prepared)||IsTransientStageReadAhead(prepared);
 }
 
@@ -126,8 +124,7 @@ Render::~Render()
             C3D_TexDelete(&item.gpu);
     Menu::FreeFont();
     if (bottom) C3D_RenderTargetDelete(bottom);
-    if (screen)
-        C3D_RenderTargetDelete(screen);
+    TouhouCtr::stereo.Shutdown();
 }
 
 void Render::Fail(const char *reason, unsigned first, unsigned second)
@@ -154,10 +151,11 @@ bool Render::Initialize()
     // Both screens share a separate composition budget.
     constexpr unsigned FrameVertices = 48000;
     constexpr unsigned CompositionVertices = 4096;
-    screen = TouhouCtr::CreateScreenTarget(GFX_TOP);
+    screen = TouhouCtr::stereo.Initialize(512);
     bottom = TouhouCtr::CreateScreenTarget(GFX_BOTTOM);
-    if (!screen || !bottom || !Menu::InitFont() || !scene.Initialize(SceneWidth, SceneHeight, GPU_RB_DEPTH16) ||
-        !sprites.Initialize(touhou_ctr_sprite_shader, sizeof(touhou_ctr_sprite_shader), FrameVertices - 16, CompositionVertices))
+    if (!screen || !bottom || !scene.Initialize(SceneWidth, SceneHeight, GPU_RB_DEPTH16) ||
+        !sprites.Initialize(touhou_ctr_sprite_shader, sizeof(touhou_ctr_sprite_shader), FrameVertices - 16, CompositionVertices) ||
+        !eyeFog.Initialize(sprites.UniformLocation("eyeFogRow")) || !Menu::InitFont())
         return false;
     Mtx_Ortho(&screenClip, 0, scene.Texture().width, scene.Texture().height, 0, 0, 1, true);
 #ifdef TH08_PERF_TEST
@@ -175,7 +173,7 @@ bool Render::Begin()
 {
     if (!frames.Begin())
         return false;
-    if (Menu::TrimIdleArtPages()) sprites.state.InvalidateTexture();
+    TouhouCtr::stereo.Begin();
     sprites.ResetArena();
     Texture *hot = nullptr;
     unsigned highestUses = 1;
@@ -189,6 +187,8 @@ bool Render::Begin()
                 hot = &item;
                 highestUses = item.uses;
             }
+            if (item.idleFrames < 0xffff)
+                ++item.idleFrames;
             item.uses = 0;
             ++it;
         }
@@ -199,6 +199,9 @@ bool Render::Begin()
             it = uploaded.erase(it);
         }
     }
+    // Reclaim the previous scene before restoring the title's selection sheets.
+    if (Menu::TrimIdleArtPages(*this))
+        sprites.state.InvalidateTexture();
     // Promote at most one frequently sampled, immutable sheet per frame.
     // The transfer must precede all draws, including offscreen captures.
     if (hot)
@@ -213,10 +216,26 @@ bool Render::Begin()
     return C3D_FrameDrawOn(scene.Target());
 }
 
+bool Render::FlushBeforeSplit()
+{
+    // A running GX queue can consume a split immediately. Make every
+    // vertex referenced by it visible before a transfer or target fill.
+    if (frames.Kicked() && !sprites.FlushArena())
+    {
+        Fail("surface vertex cache flush");
+        return false;
+    }
+    return true;
+}
+
 void Render::Clear()
 {
-    if (frames.IsOpen())
+    if (frames.IsOpen() && FlushBeforeSplit())
+    {
         TouhouCtr::ClearTarget(scene.Target(), 0xff000000);
+        if (auto *other = TouhouCtr::stereo.World(); other && Menu::GameplayVisible())
+            C3D_RenderTargetClear(other, C3D_CLEAR_ALL, 0x000000ff, 0);
+    }
 }
 
 void Render::Reset()
@@ -266,8 +285,11 @@ void Render::Present()
     TouhouCtr::Profiler::Scope compose(TouhouCtr::Profiler::Metric::Compose);
     if (frames.ShouldKickBeforeComposition())
         frames.StartRecorded(sprites);
-    C3D_FrameSplit(0);
+    if (!FlushBeforeSplit())
+        return;
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
     sprites.state.SetFog(false);
+    TouhouCtr::stereo.ClearTop(0x000000ff);
     C3D_RenderTargetClear(screen, C3D_CLEAR_COLOR, 0x000000ff, 0);
     const auto &tex = scene.Texture();
     const Tex3DS_SubTexture sub{SceneWidth, SceneHeight, 0, 1,
@@ -275,6 +297,7 @@ void Render::Present()
     {
         Screen composition(sprites);
         Screen::Begin(screen);
+        Screen::WorldImage(Menu::GameplayVisible());
         if (Menu::FieldLayout())
         {
             // TH08's arcade area is (32,16) .. (416,464) in 640x480 coordinates.
@@ -285,7 +308,7 @@ void Render::Present()
         }
         else if (!Screen::Blit({&scene.Texture(), &sub}, 40, 0))
             Fail("composition vertices");
-        Screen::Flush();
+        Screen::WorldImage(false);
         C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
                        GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
         Menu::Top(*this);
@@ -376,75 +399,103 @@ bool gateScan=false;
 unsigned gateUploaded=0;
 constexpr unsigned GateUploadBudget=3*1024*1024;
 constexpr unsigned GateLinearReserve=7*1024*1024;
-bool IsOpeningGateAsset(std::string_view name){
-    static constexpr std::string_view candidates[]={
-        "textures/7cc960100598492b", // stg1bg.anm
-        "textures/dda84b0dd8c2d510", // stg2bg.anm
-        "textures/44500f8d2bc6c45f", // stg3bg.anm
-        "textures/42451702bade2b7b", // stg3bg.anm
-        "textures/70c7a62dc6e2f4f7", // stg4abg.anm
-        "textures/6244ef0fd678008c", // stg5bg.anm
-        "textures/8b1e8205bff2d91a", // stg7bg.anm
-        "textures/20697ff8ba0f1086", // stg7bg.anm
-        "textures/cad772152cb4b6ac", // stg7bg.anm
-        "textures/6b439eda312a28af", // player00.anm
-        "textures/392a32bbae473e8d", // etama.anm
-        "textures/9ef142e8d4971655", // face_rm00.anm
-        "textures/5a83c6c8e43c8ed5", // ascii.anm
-        "textures/69363accef42f87b", // stg1txt.anm
-        "textures/9736244b74a44fd0", // stg2txt.anm
-        "textures/7ecf39ffc0c5a321", // stg3txt.anm
-        "textures/ef70cedd3189ddc7", // stg4btxt.anm
-        "textures/0e6b893e2e51acaa", // stg5txt.anm
-        "textures/20ac026438fd2c71", // stg7txt.anm
+constexpr int NotOpeningAsset = -1;
+
+int OpeningGateOrder(std::string_view name)
+{
+    struct OpeningAsset {
+        std::string_view token;
+        int order;
     };
-    for(const auto token:candidates)if(name.starts_with(token)){const auto suffix=name.substr(token.size());return suffix==".p8t"||suffix=="s.p8t";}
-    return false;
+    static constexpr OpeningAsset candidates[]{
+        {"textures/7cc960100598492b", 0}, // stg1bg.anm
+        {"textures/dda84b0dd8c2d510", 0}, // stg2bg.anm
+        {"textures/44500f8d2bc6c45f", 0}, // stg3bg.anm
+        {"textures/42451702bade2b7b", 1}, // stg3bg.anm
+        {"textures/70c7a62dc6e2f4f7", 0}, // stg4abg.anm
+        {"textures/6244ef0fd678008c", 0}, // stg5bg.anm
+        {"textures/8b1e8205bff2d91a", 0}, // stg7bg.anm
+        {"textures/20697ff8ba0f1086", 1}, // stg7bg.anm
+        {"textures/cad772152cb4b6ac", 2}, // stg7bg.anm
+        {"textures/6b439eda312a28af", 3}, // player00.anm
+        {"textures/392a32bbae473e8d", 4}, // etama.anm
+        {"textures/9ef142e8d4971655", 5}, // face_rm00.anm
+        {"textures/5a83c6c8e43c8ed5", 6}, // ascii.anm
+        {"textures/69363accef42f87b", 7}, // stg1txt.anm
+        {"textures/9736244b74a44fd0", 7}, // stg2txt.anm
+        {"textures/7ecf39ffc0c5a321", 7}, // stg3txt.anm
+        {"textures/ef70cedd3189ddc7", 7}, // stg4btxt.anm
+        {"textures/0e6b893e2e51acaa", 7}, // stg5txt.anm
+        {"textures/20ac026438fd2c71", 7}, // stg7txt.anm
+    };
+    for (const auto &candidate : candidates)
+        if (MatchesPreparedTexture(name, candidate.token))
+            return candidate.order;
+    return NotOpeningAsset;
 }
- }
-void PrepareStageTextureGate(th08::AnmLibrary& library,th08::TextureStore& store,unsigned stage){
-    ClearLateDialogueReadAhead();
-    gateScan=true;gateUploaded=0;
-    TouhouCtr::Log::Texture("STAGE GATE begin free=%u vram=%u",unsigned(linearSpaceFree()),unsigned(vramSpaceFree()));
-    struct Candidate{th08::u32 handle;unsigned order;};
-    std::array<Candidate,32> candidates{};unsigned count=0;
-    const auto order=[](std::string_view name){
-        if(name.starts_with("textures/8b1e8205bff2d91a"))return 0u;
-        if(name.starts_with("textures/20697ff8ba0f1086"))return 1u;
-        if(name.starts_with("textures/cad772152cb4b6ac"))return 2u;
-        if(name.starts_with("textures/42451702bade2b7b"))return 1u;
-        if(name.starts_with("textures/6b439eda312a28af"))return 3u;
-        if(name.starts_with("textures/392a32bbae473e8d"))return 4u;
-        if(name.starts_with("textures/9ef142e8d4971655"))return 5u;
-        if(name.starts_with("textures/5a83c6c8e43c8ed5"))return 6u;
-        if(name.starts_with("textures/69363accef42f87b")||name.starts_with("textures/9736244b74a44fd0")||name.starts_with("textures/7ecf39ffc0c5a321")||name.starts_with("textures/ef70cedd3189ddc7")||name.starts_with("textures/0e6b893e2e51acaa")||name.starts_with("textures/20ac026438fd2c71"))return 7u;
-        return 0u;
-    };
-    for(int slot=0;slot<25;++slot){auto* a=library.get(slot);const auto* res=library.resource(slot);if(!a||!res||!a->textures)continue;
-        const auto* slots=static_cast<const th08::AnmTextureEntry*>(a->textures);
-        for(unsigned i=0;i<res->textures().size();++i){const auto handle=slots[i].texture;auto* rec=store.get(handle);
-            if(!rec||rec->render_target||rec->revision!=1)continue;
-            // Read only measured mid-stage assets of the current loaded ANM library.
-            // This cache never allocates GPU/linear memory before its first draw.
-            if(IsLateDialogueReadAhead(rec->image.prepared))CachePreparedTexture(rec->image);
-            if(!IsOpeningGateAsset(rec->image.prepared)||count>=candidates.size())continue;
-            bool seen=false;for(unsigned j=0;j<count;++j)if(candidates[j].handle==handle){seen=true;break;}
-            if(!seen)candidates[count++]={handle,order(rec->image.prepared)};
+
+template<class Visit>
+void VisitLoadedStaticTextures(th08::AnmLibrary &library, th08::TextureStore &store,
+                              Visit visit)
+{
+    for (int animationSlot = 0; animationSlot < 25; ++animationSlot) {
+        auto *animation = library.get(animationSlot);
+        const auto *resource = library.resource(animationSlot);
+        if (!animation || !resource || !animation->textures)
+            continue;
+        const auto *textureSlots = static_cast<const th08::AnmTextureEntry *>(animation->textures);
+        for (unsigned index = 0; index < resource->textures().size(); ++index) {
+            const auto handle = textureSlots[index].texture;
+            const auto *record = store.get(handle);
+            if (record && !record->render_target && record->revision == 1)
+                visit(handle, record->image);
         }
     }
-    std::sort(candidates.begin(),candidates.begin()+count,[](const Candidate& a,const Candidate& b){return a.order==b.order?a.handle<b.handle:a.order<b.order;});
-    for(unsigned i=0;i<count;++i)store.prepare(candidates[i].handle);
+}
+}
+
+void PrepareStageTextureGate(th08::AnmLibrary &library, th08::TextureStore &store,
+                             unsigned stage)
+{
+    ClearLateDialogueReadAhead();
+    gateScan = true;
+    gateUploaded = 0;
+    TouhouCtr::Log::Texture("STAGE GATE begin free=%u vram=%u", unsigned(linearSpaceFree()), unsigned(vramSpaceFree()));
+    struct Candidate {
+        th08::u32 handle;
+        int order;
+    };
+    std::array<Candidate, 32> candidates{};
+    unsigned count = 0;
+    VisitLoadedStaticTextures(library, store, [&](th08::u32 handle, const th08::TexturePixels &image) {
+        // Read only measured mid-stage assets of the current loaded ANM library.
+        // This cache never allocates GPU/linear memory before its first draw.
+        if (IsLateDialogueReadAhead(image.prepared))
+            CachePreparedTexture(image);
+        const int order = OpeningGateOrder(image.prepared);
+        if (order == NotOpeningAsset || count >= candidates.size())
+            return;
+        const bool seen = std::any_of(candidates.begin(), candidates.begin() + count,
+                                      [&](const Candidate &candidate) { return candidate.handle == handle; });
+        if (!seen)
+            candidates[count++] = {handle, order};
+    });
+    std::sort(candidates.begin(), candidates.begin() + count,
+              [](const Candidate &first, const Candidate &second) {
+                  return first.order == second.order ? first.handle < second.handle :
+                                                       first.order < second.order;
+              });
+    for (unsigned index = 0; index < count; ++index)
+        store.prepare(candidates[index].handle);
+
     // The established 2 MiB dialogue cache and opening uploads get priority.
     // Additional measured stage assets have a separate 1.5 MiB heap allowance.
-    for(int slot=0;slot<25;++slot){auto* a=library.get(slot);const auto* res=library.resource(slot);if(!a||!res||!a->textures)continue;
-        const auto* slots=static_cast<const th08::AnmTextureEntry*>(a->textures);
-        for(unsigned i=0;i<res->textures().size();++i){
-            const auto* rec=store.get(slots[i].texture);
-            if(rec&&!rec->render_target&&rec->revision==1&&IsMeasuredStageReadAhead(rec->image.prepared,stage))CachePreparedTexture(rec->image);
-        }
-    }
-    TouhouCtr::Log::Texture("STAGE GATE end free=%u vram=%u",unsigned(linearSpaceFree()),unsigned(vramSpaceFree()));
-    gateScan=false;
+    VisitLoadedStaticTextures(library, store, [&](th08::u32, const th08::TexturePixels &image) {
+        if (IsMeasuredStageReadAhead(image.prepared, stage))
+            CachePreparedTexture(image);
+    });
+    TouhouCtr::Log::Texture("STAGE GATE end free=%u vram=%u", unsigned(linearSpaceFree()), unsigned(vramSpaceFree()));
+    gateScan = false;
 }
 void Render::WarmTexture(th08::u32 handle)
 {
@@ -452,7 +503,7 @@ void Render::WarmTexture(th08::u32 handle)
     if (!entry || entry->image.prepared.empty())
         return;
     if(gateScan){
-        if(entry->render_target||entry->revision!=1||!IsOpeningGateAsset(entry->image.prepared))return;
+        if(entry->render_target||entry->revision!=1||OpeningGateOrder(entry->image.prepared) == NotOpeningAsset)return;
         const auto found=uploaded.find(handle);if(found!=uploaded.end()&&found->second.gpu.data&&found->second.revision==entry->revision)return;
         const auto& image=entry->image;
         if(!image.width||!image.height||image.width>1024||image.height>1024)return;
@@ -483,6 +534,32 @@ void Render::WarmTexture(th08::u32 handle)
         CachePreparedTexture(image);
 }
 
+bool Render::ReleaseIdleTexture()
+{
+    if (!frames.IsOpen() || !Menu::GameplayVisible())
+        return false;
+    // Only immutable sheets can be reloaded from SD. Keep the current frame,
+    // captures, dynamic text and the previous frame's working set intact.
+    Texture *oldest = nullptr;
+    for (auto &[handle, item] : uploaded)
+    {
+        if (!item.gpu.data || item.idleFrames < 2 || TouhouCtr::InVram(item.gpu.data))
+            continue;
+        const auto *entry = textures->get(handle);
+        if (!entry || entry->render_target || entry->revision != 1 || entry->image.prepared.empty())
+            continue;
+        if (!oldest || item.idleFrames > oldest->idleFrames)
+            oldest = &item;
+    }
+    if (!oldest)
+        return false;
+    residentBytes -= oldest->gpu.size;
+    C3D_TexDelete(&oldest->gpu);
+    *oldest = {};
+    sprites.state.InvalidateTexture();
+    return true;
+}
+
 Render::Texture *Render::GetTexture(th08::u32 handle, bool optional)
 {
     const auto *entry = textures ? textures->get(handle) : nullptr;
@@ -497,13 +574,19 @@ Render::Texture *Render::GetTexture(th08::u32 handle, bool optional)
         return nullptr;
     auto &item = uploaded[handle];
     if (item.gpu.data && item.revision == entry->revision)
+    {
+        if (!optional)
+            item.idleFrames = 0;
         return &item;
+    }
     const unsigned width = entry->image.width, height = entry->image.height;
     if (!width || !height || width > 1024 || height > 1024)
         return nullptr;
     C3D_Tex next{};
     const bool prepared = !entry->image.prepared.empty() && entry->revision == 1;
-    if (!(prepared ? UploadPreparedTexture(next, entry->image) : UploadGeneratedTexture(next, entry->image)))
+    const bool reclaim = !optional && frames.IsOpen();
+    if (!(prepared ? UploadPreparedTexture(next, entry->image, reclaim)
+                   : UploadGeneratedTexture(next, entry->image, reclaim)))
     {
         if (!optional)
             Fail(prepared ? "prepared texture" : "generated texture", handle, entry->revision);
@@ -523,20 +606,14 @@ void Render::ApplyState(Texture *texture, bool world)
     auto &state = sprites.state;
     const auto source = drawState.blend ? Blend(drawState.sourceBlend) : GPU_ONE;
     const auto dest = drawState.blend ? Blend(drawState.destinationBlend) : GPU_ZERO;
-    state.SetBlend(source, dest, source, dest);
+    // The PC backbuffer is XRGB. Preserve its opaque destination alpha
+    // when emulating it with an RGBA render target, including captures.
+    state.SetBlend(source, dest, GPU_ZERO, GPU_ONE);
     state.SetDepthTest(drawState.depthTest, DepthCompare(drawState.depthCompare),
                        GPU_WRITEMASK(GPU_WRITE_COLOR | (drawState.depthWrite ? GPU_WRITE_DEPTH : 0)));
     state.SetAlphaTest(drawState.alphaTest, Compare(drawState.alphaCompare), drawState.alphaReference);
     state.SetDepthMap(-1, 0);
-    const bool fog = world && drawState.fog && drawState.fogFar > drawState.fogNear;
-    state.SetFog(fog);
-    if (fog)
-    {
-        const auto &projection = matrices[unsigned(th08::MatrixKind::Projection)].m;
-        C3D_FogLutBind(&fogTables.For({projection[2][2], projection[2][3], projection[3][2],
-            projection[3][3], 1.f, 0.f, drawState.fogNear, drawState.fogFar}));
-        state.SetFogColor(TouhouCtr::SwapRedBlue(drawState.fogColor));
-    }
+    state.SetFog(false);
     const auto arg = [&](th08::Argument input) { return texture ? Source(input.source) : GPU_PRIMARY_COLOR; };
     const auto first = [&](const th08::Combiner &combiner) {
         return arg(combiner.operation == th08::ColorOperation::Second ? combiner.second : combiner.first);
@@ -593,6 +670,7 @@ void Render::ApplyState(Texture *texture, bool world)
         const auto view = Matrix(matrices[unsigned(th08::MatrixKind::View)]);
         const auto perspective = Matrix(matrices[unsigned(th08::MatrixKind::Projection)]);
         Mtx_Multiply(&viewWorld, &view, &model);
+        eyeZ = viewWorld.r[2];
         Mtx_Multiply(&projection, &perspective, &viewWorld);
         const float halfWidth = viewport.width * Scale * .5f, halfHeight = viewport.height * Scale * .5f;
         pixels.r[0] = FVec4_New(halfWidth, 0, 0, left + halfWidth + .25f);
@@ -609,9 +687,13 @@ void Render::ApplyState(Texture *texture, bool world)
         state.SetClipRow(sprites.ClipLocation(), row, clip.r[row]);
 }
 
-void Render::Submit(GPU_Primitive_t mode, const Vertex *vertices, unsigned count)
+void Render::Submit(GPU_Primitive_t mode, const Vertex *vertices, unsigned count, bool stage)
 {
-    sprites.quads.DrawArrays(mode, unsigned(vertices - sprites.Arena()), count);
+    auto draw = [&] { sprites.quads.DrawArrays(mode, unsigned(vertices - sprites.Arena()), count); };
+    if (Menu::GameplayVisible())
+        TouhouCtr::stereo.Submit(scene.Target(), sprites.ClipLocation(), stage ? 30.f : 0.f, 256.f, draw);
+    else
+        draw();
     frames.NoteDraw();
     TouhouCtr::Profiler::CountDraw(count, textureBound);
     if (frames.ShouldKick())
@@ -723,14 +805,25 @@ void Render::draw(th08::Primitive primitive, th08::VertexFormat format, const vo
     }
     auto *texture = format != th08::VertexFormat::Untextured ? GetTexture(boundTexture) : nullptr;
     const bool world = format == th08::VertexFormat::World || format == th08::VertexFormat::ColoredWorld;
+    // Camera::stage uses a 30-unit near plane. The gameplay camera uses one.
+    const bool stage = world && matrices[unsigned(th08::MatrixKind::Projection)].m[3][2] < -30.f;
     ApplyState(texture, world);
+    const bool fog = world && drawState.fog && drawState.fogFar > drawState.fogNear;
+    if (fog)
+        eyeFog.Bind(eyeZ, drawState.fogNear, drawState.fogFar, TouhouCtr::SwapRedBlue(drawState.fogColor));
     if(indexedQuad){
-        sprites.quads.Draw(unsigned(out-sprites.Arena()),count);
+        auto batch = [&] { sprites.quads.Draw(unsigned(out - sprites.Arena()), count); };
+        if (Menu::GameplayVisible())
+            TouhouCtr::stereo.Submit(scene.Target(), sprites.ClipLocation(), stage ? 30.f : 0.f, 256.f, batch);
+        else
+            batch();
         frames.NoteDraw();
         TouhouCtr::Profiler::CountDraw(gpuCount,textureBound);
         if(frames.ShouldKick())frames.StartRecorded(sprites);
         ++drawCalls;
-    }else Submit(mode,out,gpuCount);
+    }else Submit(mode,out,gpuCount,stage);
+    if (fog)
+        eyeFog.Unbind();
 }
 
 void Render::clear_target(th08::u32 flags, th08::u32 color, float depth, th08::u32)
@@ -745,8 +838,14 @@ void Render::clear_target(th08::u32 flags, th08::u32 color, float depth, th08::u
     if (region.left >= region.right || region.top >= region.bottom)
         return;
     if (flags & 1)
+    {
+        color |= 0xff000000;
+        if (auto *other = TouhouCtr::stereo.World(); other && Menu::GameplayVisible())
+            if (!TouhouCtr::ClearSurfaceRect(frames, sprites, *other, region, TouhouCtr::SwapRedBlue(color)))
+                Fail("right surface clear", flags);
         if (!TouhouCtr::ClearSurfaceRect(frames, sprites, *scene.Target(), region, TouhouCtr::SwapRedBlue(color)))
             Fail("clear surface", flags);
+    }
     if (!(flags & 2))
         return;
     auto *vertices = sprites.Reserve(4);
@@ -786,6 +885,8 @@ bool Render::Capture(th08::u32 handle, TouhouCtr::SurfaceRect source, TouhouCtr:
         Fail("capture texture missing", handle);
         return false;
     }
+    if (!FlushBeforeSplit())
+        return false;
     auto it = captures.find(handle);
     if (it == captures.end())
     {
@@ -798,7 +899,7 @@ bool Render::Capture(th08::u32 handle, TouhouCtr::SurfaceRect source, TouhouCtr:
         it = captures.emplace(handle, std::move(buffer)).first;
         TouhouCtr::ClearTarget(it->second->Target(), 0);
     }
-    C3D_FrameSplit(0);
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);
     auto *target = it->second->Target();
     auto &tex = scene.Texture();
     if (!source.Fits(scene.Width(), scene.Height()) || !destination.Fits(it->second->Width(), it->second->Height()))
@@ -841,11 +942,14 @@ bool Render::DrawImage(th08::u32 handle, int x, int y, unsigned logicalWidth, un
         return false;
     const float right = logicalWidth-x, bottom = logicalHeight-y;
     const float u = float(x) / logicalWidth, v = float(y) / logicalHeight;
+    // A surface copy starts at the pixel edge, not at a D3D sprite's
+    // pixel center. Cancel draw()'s half-pixel screen-vertex adjustment.
+    constexpr float edge = -.5f;
     const th08::SpriteVertex vertices[4]{
-        {{0, 0, 0}, 1, 0xffffffff, {u, v}},
-        {{right, 0, 0}, 1, 0xffffffff, {1, v}},
-        {{0, bottom, 0}, 1, 0xffffffff, {u, 1}},
-        {{right, bottom, 0}, 1, 0xffffffff, {1, 1}}
+        {{edge, edge, 0}, 1, 0xffffffff, {u, v}},
+        {{right + edge, edge, 0}, 1, 0xffffffff, {1, v}},
+        {{edge, bottom + edge, 0}, 1, 0xffffffff, {u, 1}},
+        {{right + edge, bottom + edge, 0}, 1, 0xffffffff, {1, 1}}
     };
     const auto state = drawState;
     const auto oldView = viewport;
@@ -854,6 +958,8 @@ bool Render::DrawImage(th08::u32 handle, int x, int y, unsigned logicalWidth, un
     boundTexture = handle;
     drawState.depthTest = drawState.depthWrite = drawState.alphaTest = drawState.blend = false;
     drawState.color = drawState.alpha = {th08::ColorOperation::First, {th08::ArgumentSource::Texture}};
+    drawState.addressU = drawState.addressV = th08::Address::Clamp;
+    drawState.minFilter = drawState.magFilter = th08::Filter::Linear;
     draw(th08::Primitive::Strip, th08::VertexFormat::Screen, vertices, 4);
     drawState = state;
     set_viewport(oldView);

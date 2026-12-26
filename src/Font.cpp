@@ -1,12 +1,19 @@
 #include "Assets.hpp"
+#include "Menu.hpp"
+#include <AnmLayout.hpp>
 
 #include <3ds.h>
 #include <array>
+#include <algorithm>
+#include <cstring>
 #include <cp932_map.hpp>
 #include <touhou_ctr/TiledTexture.hpp>
 
 namespace Th08Ctr
 {
+namespace {
+const th08::JapaneseFonts *dialogueFonts = nullptr;
+}
 bool InitializeFonts(th08::JapaneseFonts &fonts)
 {
     std::vector<th08::u8> blend(16 * 32 * 256);
@@ -15,7 +22,49 @@ bool InitializeFonts(th08::JapaneseFonts &fonts)
             for (unsigned next = 0; next < 256; next++)
                 blend[(coverage * 32 + previous) * 256 + next] =
                     (previous * 255 * (15-coverage) + next * 31 * coverage + 1912) / 3825;
-    return fonts.encoding.load(th08Cp932, sizeof(th08Cp932)) && fonts.load_blend(blend.data(), blend.size());
+    if (!fonts.encoding.load(th08Cp932, sizeof(th08Cp932)) || !fonts.load_blend(blend.data(), blend.size()))
+        return false;
+    dialogueFonts = &fonts;
+    return true;
+}
+
+char *Menu::DialogueLineEnd(char *text, const th08::AnmVm &vm)
+{
+    // AnmText rasterizes glyphs at twice the sprite resolution, then draws
+    // the strip at 1.6x. Use the same font and CP932 decoder for wrapping.
+    const auto &sprite = *vm.loadedSprite;
+    const int fontWidth = vm.fontWidth ? vm.fontWidth : 15;
+    const bool bold = fontWidth > 8;
+    const int rasterHeight = bold ? int(fontWidth * sprite.scaleFactor.x) : 8;
+    const auto *font = dialogueFonts->find(rasterHeight * 2 - (bold ? 2 : 0), bold ? 600 : 400);
+    const float stripWidth = std::min(220.f, sprite.widthPx);
+    const int sourceWidth = std::min(int(sprite.width) * 2, 1024);
+    const int inkLimit = int(stripWidth * sprite.scaleFactor.x * sourceWidth / sprite.width) - 4;
+    const auto *first = reinterpret_cast<const th08::u8 *>(text);
+    const auto *end = first + std::strlen(text);
+    const auto *cursor = first;
+    const auto *wordEnd = first;
+    const auto *fit = first;
+    int advance = 0;
+    while (cursor < end) {
+        const auto *start = cursor;
+        const auto code = dialogueFonts->encoding.next(cursor, end);
+        const auto *glyph = font ? font->find(code) : nullptr;
+        if (!glyph && font) glyph = font->find(0x30fb);
+        // The raster substitutes the middle dot for unsupported characters.
+        // Reserve a complete cell if even that glyph is unavailable.
+        const int glyphAdvance = glyph ? glyph->advance : rasterHeight * 2;
+        const int glyphExtent = glyph ? std::max<int>(glyphAdvance, glyph->left + glyph->width) : glyphAdvance;
+        if (advance + glyphExtent > inkLimit) {
+            if (fit == first) fit = cursor;
+            break;
+        }
+        if (code == ' ') wordEnd = start;
+        advance += glyphAdvance;
+        fit = cursor;
+    }
+    if (fit != end && *fit != ' ' && wordEnd != first) fit = wordEnd;
+    return text + (fit - first);
 }
 }
 

@@ -38,7 +38,7 @@ def replace_box(data, spans, lines):
         if opcode == 3:
             color, row = struct.unpack_from("<hh", data, start + 4)
             prefix = struct.pack("<hh", color, row + max(0, index + 1 - len(spans)))
-        text = line.translate(str.maketrans({"’": "'", "”": '"', "…": "...", "—": "--"}))
+        text = line.partition("\x14")[0].translate(str.maketrans({"’": "'", "”": '"', "…": "...", "—": "--"}))
         raw = text.encode("ascii") + b"\0"
         raw += bytes(-len(raw) % 4)
         payload = prefix + bytes(c ^ 0x77 for c in raw)

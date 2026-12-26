@@ -31,17 +31,30 @@ void PauseInput() {
 }
 
 bool DrawPause(bool top) {
-  if (!Paused())
+  static int openFrames = 0;
+  if (!Paused()) {
+    openFrames = 0;
     return false;
+  }
   const bool retry = app->game.retrying;
   const auto &ascii = app->ascii.state;
   const int state = retry ? ascii.retry.state : ascii.pause.state;
   const int frames = retry ? ascii.retry.frames : ascii.pause.frames;
   const bool confirm = !retry && state >= 5 && state <= 8;
   const auto &sheet = options.japanese ? Art::pauseJaList : Art::pauseUsList;
-  const float t=std::clamp(frames/12.f,0.f,1.f);
+  const bool closing = retry ? state >= 3 : state == 4 || state >= 9;
+  // The gameplay snapshot can still say paused after the menu has closed.
+  if (state == 0) {
+    openFrames = 0;
+    return false;
+  }
+  if (top && !closing)
+    openFrames = std::min(openFrames + 1, 12);
+  const int duration = retry && state == 3 ? 30 : 20;
+  const float remainingFade = std::clamp(1.f - float(frames) / duration, 0.f, 1.f);
+  const float t = openFrames / 12.f * (closing ? remainingFade : 1.f);
   const float fade=t*t*(3-2*t);
-  const float shade=confirm?1.f:fade;
+  const float shade = confirm ? 1.f : fade;
   if (top) {
     Tile(sheet[retry ? 5 : 0], 200, 108, .75f, int(255*shade), true);
     return true;
@@ -68,8 +81,8 @@ bool DrawPause(bool top) {
     }
     item(7, confirm ? 100 : 160, confirm ? 122 : 104, state % 2 == 1);
     item(8, confirm ? 220 : 160, confirm ? 122 : 136, state % 2 == 0);
-  } else if (state >= 1 && state <= 3) {
-    item(1, 160, 80, state == 1);
+  } else if (state >= 1 && state <= 4) {
+    item(1, 160, 80, state == 1 || state == 4);
     item(2, 160, 112, state == 2);
     if (!app->game.menus.context.replay())
       item(3, 160, 144, state == 3);

@@ -91,7 +91,7 @@ void ReplayTable(const th08::ReplayMetadata *entries, const char (*numbers)[8],
   const bool jp = options.japanese;
   Tile(Crop(jp ? Art::t2 : Art::replayEn, 0, 0, 256, 32), 55, 3, .7f);
   Label(144, 30, "Replay", 11);
-  const char *headers[]{"No.", "Name", "Date", "Player", "Rank"};
+  const char *headers[]{"No.", "Name", "Date", "Player", "Rank / No."};
   const int centers[]{30, 73, 120, 170, 240};
   constexpr int widths[]{26, 49, 35, 54, 55};
   for (int i = 0; i < 5; ++i)
@@ -120,7 +120,11 @@ void ReplayTable(const th08::ReplayMetadata *entries, const char (*numbers)[8],
     Label(120, y, text, 9.5f, color, 35);
     Label(170, y, r.shot_type < 4 ? teams[r.shot_type] : shots[r.shot_type],
           9.5f, color, 54);
-    Label(240, y, difficulties[r.difficulty], 9.5f, color, 55);
+    if (r.spell_number >= 0 && r.spell_number < 222) {
+      std::snprintf(text, sizeof text, "No.%03d", int(r.spell_number) + 1);
+      Label(240, y, text, 9.5f, color, 55);
+    } else
+      Label(240, y, difficulties[r.difficulty], 9.5f, color, 55);
   }
 }
 
@@ -165,9 +169,23 @@ bool DrawReplay(bool top) {
   Label(77, 65, shots[TeamOf(player)], 13, rose, 76);
   Label(160, 65, player < 4 ? "Team" : shots[player], 13, rose, 76);
   Label(243, 65, difficulties[record.difficulty], 13, gold, 76);
-  Label(51, 85, "Stage", 11, picking ? gold : dim);
-  Rule(76, 85, 292);
   const ReplayGrid grid(record);
+  const bool spell = record.spell_number >= 0 && record.spell_number < 222;
+  if (spell) {
+    // Retail replay details use spell number, score and card name for a
+    // practice replay. Preserve the selectable stage grid beneath them.
+    std::snprintf(text, sizeof text, "No.%03d", int(record.spell_number) + 1);
+    Label(64, 85, text, 11, gold, 80);
+    std::snprintf(text, sizeof text, "%llu", ScoreDisplay::Value(record.spell_score));
+    Label(240, 85, text, 11, gold, 112);
+    const auto title = SpellTitle(record.spell_number);
+    const float available = float(grid.top - 7 - 92);
+    const float scale = std::min({1.f, 276.f / title.w, available / title.h});
+    Tile(title, 160, 92 + (available - title.h * scale) / 2, scale, 255, true);
+  } else {
+    Label(51, 85, "Stage", 11, picking ? gold : dim);
+    Rule(76, 85, 292);
+  }
   for (int j = 0; j < grid.count; ++j) {
     const int stage = grid.stages[j];
     const int y = grid.top + (j % grid.rows) * 16;
@@ -178,15 +196,15 @@ bool DrawReplay(bool top) {
     const int start = j / grid.rows * grid.rows;
     int width = 0;
     for (int k = start; k < std::min(grid.count, start + grid.rows); ++k) {
-      const int digits = std::snprintf(text, sizeof text, "%u",
-                                       replayScores[index][grid.stages[k]]);
+      const int digits = std::snprintf(text, sizeof text, "%llu",
+                                       ScoreDisplay::Value(replayScores[index][grid.stages[k]]));
       width = std::max(width, std::min(90, digits * 12));
     }
     const int left = center - (width + 24) / 2;
     if (active)
       Arrow(left - 11, y);
     Label(left + 6, y, stage == 8 ? "EX" : stages[stage], 13, color, 22);
-    std::snprintf(text, sizeof text, "%u", replayScores[index][stage]);
+    std::snprintf(text, sizeof text, "%llu", ScoreDisplay::Value(replayScores[index][stage]));
     Label(center + 12, y, text, 13, color, width);
   }
   if (jp)

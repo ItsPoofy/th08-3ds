@@ -9,6 +9,9 @@ import zlib
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "th07-3ds/tools"))
+from menu_art import render_button
+
 PADDING = 12
 SCALE = 3
 ORIGINAL = {
@@ -67,7 +70,7 @@ def originals(source):
         yield name, sheet.crop((x, y, x+w, y+h))
 
 
-SETTINGS = """Gameplay|Controls|Display|Audio|Content|Diagnostics|Back|Language|Player Sprites|Reset Defaults|Catch Up|Toggle Fire|Toggle Focus|Screen Mode|Quick Info|Boss Bar|FPS Counter|Rank Display|SFX|Sound Effect|Allow 200%|Performance|English|Japanese|OG|New|Top|Original|Sidebar|Playfield|Both|None|Modern|Press Key|A|B|X|Y|L|R|Start|error|startup|lifecycle|scene|frame|gpu|texture|memory|audio|input|replay|timing""".split("|")
+SETTINGS = """Gameplay|Controls|Display|Audio|Content|Diagnostics|Back|Language|Player Sprites|Reset Defaults|Catch Up|Gameplay Bug Fixes|Toggle Fire|Toggle Focus|Screen Mode|Quick Info|Boss Bar|FPS Counter|Rank Display|SFX|Sound Effect|Allow 200%|Performance|English|Japanese|OG|New|Top|Original|Sidebar|Playfield|Both|None|Modern|Press Key|A|B|X|Y|L|R|Start|error|startup|lifecycle|scene|frame|gpu|texture|memory|audio|input|replay|timing""".split("|")
 
 
 # Ordered by EnemyNameAtlas sprite, including Last Words and Extra Keine.
@@ -93,8 +96,6 @@ CARDS = (
 
 
 def pack_cards(sheet, y, font_path):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "th07-3ds/tools"))
-    from menu_art import render_button
     regions = []
     for size, glow, offset in ((33, "#32152a", 1), (54, "#230c19", 0)):
         font = ImageFont.truetype(str(font_path), size)
@@ -102,7 +103,24 @@ def pack_cards(sheet, y, font_path):
         for card in CARDS:
             for text in card[offset::2]:
                 tile = render_button(text, font, glow)
-                if tile.width > 102:
+                if offset and tile.width > 97:
+                    breaks = [i for i, char in enumerate(text) if char in " -"]
+                    if not breaks:
+                        breaks = list(range(1, len(text)))
+                    def split(i):
+                        cut = i + (text[i] == "-")
+                        return text[:cut].strip(), text[cut:].strip()
+                    lines = min(map(split, breaks), key=lambda pair: max(map(font.getlength, pair)))
+                    rows = [render_button(line, font, glow) for line in lines]
+                    width = max(row.width for row in rows)
+                    # Keep the compact line pitch independent of the longest row.
+                    tile = Image.new("RGBA", (min(width, 97), 34))
+                    for row, center in zip(rows, (11, 22)):
+                        if width > 97:
+                            row = row.resize((round(row.width * 97 / width), row.height),
+                                             Image.Resampling.LANCZOS)
+                        tile.alpha_composite(row, ((tile.width - row.width) // 2, center - row.height // 2))
+                elif not offset and tile.width > 102:
                     tile = tile.resize((102, tile.height), Image.Resampling.LANCZOS)
                 if x + tile.width > sheet.width:
                     y += height + 1
@@ -127,7 +145,8 @@ def build(source, font_path, gothic, output):
     labels["SettingsOption"] = render("Option", font)
     labels["SettingsStart"] = render("Start", font)
     version = json.loads(Path(__file__).resolve().parents[1].joinpath("updates.json").read_text())["version"]
-    labels["version"] = render("Version " + version.removesuffix(".0"), font)
+    compact = ImageFont.truetype(str(font_path), 48, layout_engine=ImageFont.Layout.BASIC)
+    labels["version"] = render("Version " + version.removesuffix(".0"), compact)
     labels["Check for Updates"] = render("Check for Updates", font)
     values = SETTINGS + list("0123456789") + [f"{i}%" for i in range(0, 201, 10)]
     for name in values:
@@ -141,7 +160,10 @@ def build(source, font_path, gothic, output):
     sheet = Image.new("RGBA", (1024, 1024))
     positions = {}
     rows = [0] * (sheet.height // 56)
-    for name, tile in sorted(labels.items(), key=lambda item: -item[1].width):
+    # Keep every title row and the prompt on the same page during transitions.
+    title = {"Start", "Extra Start", "Practice Start", "Replay", "Result",
+             "Music Room", "Option", "version", "promptEn", "promptJa"}
+    for name, tile in sorted(labels.items(), key=lambda item: (item[0] not in title, -item[1].width)):
         x0, y0, x1, y1 = tile.getbbox()
         if not (x0 > 0 and y0 > 0 and x1 < tile.width and y1 < tile.height):
             raise ValueError(f"Clipped glow: {name}")
@@ -150,23 +172,38 @@ def build(source, font_path, gothic, output):
         sheet.paste(tile, (x,y))
         positions[name] = (x,y,tile.width)
         rows[row] += tile.width
-    cards = pack_cards(sheet, 56 * sum(bool(x) for x in rows), gothic)
-    rgba = np.asarray(sheet)[:,:,::-1].copy().view("<u4")[:,:,0]
-    tiled = rgba.reshape(128,2,2,2,128,2,2,2).transpose(0,4,1,5,2,6,3,7)
-    data = zlib.compress(tiled.tobytes(),9)
+    # Four 56-pixel rows fit one 256-pixel page. Boss labels have their
+    # own page so gameplay never needs to retain the menu buttons.
+    pages = []
+    for start in range(0, 56 * sum(bool(x) for x in rows), 224):
+        page = Image.new("RGBA", (1024, 256))
+        page.paste(sheet.crop((0, start, 1024, start + 224)))
+        pages.append(page)
+    card_sheet = Image.new("RGBA", (1024, 256))
+    cards = pack_cards(card_sheet, 0, gothic)
+    pages.append(card_sheet)
     with output.open("w", encoding="ascii") as out:
-        print("namespace Buttons { struct Label {const char *text; int x,y,w;};",file=out)
+        print("namespace Buttons { struct Label {const char *text; int x,y,w,page;};",file=out)
         print("constexpr struct Region {int x,y,w,h;} cards[]={", file=out)
         for region in cards:
             print("{%d,%d,%d,%d}," % region, file=out)
         print("};", file=out)
         print("constexpr Label labels[]={",file=out)
         for name,(x,y,w) in sorted(positions.items()):
-            print(f'{{"{name}",{x},{y},{w}}},',file=out)
-        print("}; constexpr unsigned char pixels[]={",file=out)
-        for start in range(0,len(data),64):
-            print(",".join(map(str,data[start:start+64]))+",",file=out)
-        print("}; }",file=out)
+            print(f'{{"{name}",{x},{y % 224},{w},{y // 224}}},',file=out)
+        print("};", file=out)
+        for index, page in enumerate(pages):
+            rgba = np.asarray(page)[:, :, ::-1].copy().view("<u4")[:, :, 0]
+            tiled = rgba.reshape(32, 2, 2, 2, 128, 2, 2, 2).transpose(0, 4, 1, 5, 2, 6, 3, 7)
+            data = zlib.compress(tiled.tobytes(), 9)
+            print(f"constexpr unsigned char pixels{index}[]={{", file=out)
+            for start in range(0, len(data), 64):
+                print(",".join(map(str, data[start:start+64])) + ",", file=out)
+            print("};", file=out)
+        print("constexpr struct Page {const unsigned char *data; unsigned size;} pages[]={", file=out)
+        for index in range(len(pages)):
+            print(f"{{pixels{index}, sizeof pixels{index}}},", file=out)
+        print("}; }", file=out)
     print(f"{len(labels)} labels, clear edges, {sum(bool(x) for x in rows)} rows")
 
 

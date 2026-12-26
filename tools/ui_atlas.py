@@ -7,7 +7,7 @@ import zlib
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 source, output, labels, cursor_dir, gothic, english, ring, spell_hud = map(Path, sys.argv[1:])
 data = json.JSONDecoder().raw_decode(source.read_text("utf8").split("const D=", 1)[1])[0]
@@ -88,6 +88,17 @@ for i, japanese in enumerate(data["spells"]):
 
 for key in ("t2", "h0", "replayEn", "resultLogo"):
     add(key, image(key))
+# TH06 gameplay_material uses alternating mirrored 160x16 strips.
+# Store one complete vertical period of the 400x480 surface in the HUD atlas.
+material = tiles["h0"].crop((0, 240, 160, 256))
+material.putalpha(255)
+strip = Image.new("RGBA", (512, 32))
+for x in range(0, 400, 160):
+    tile = ImageOps.mirror(material) if x // 160 % 2 else material
+    strip.paste(tile, (x, 0))
+    strip.paste(ImageOps.flip(tile), (x, 16))
+
+
 for index in range(8):
     add(f"portrait{index}", image(f"t{[3,4,6,5,7,8,9,10][index]}"), (164,164))
     for jp in range(2):
@@ -109,13 +120,36 @@ add("musicLogo", image("m0").crop((0, 0, 256, 64)))
 for key, url in json.loads(labels.read_text("utf8")).items():
     tile = Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))).convert("RGBA")
     add(key, tile, (tile.width // 2, tile.height // 2))
+
+def music_lines(lines, japanese):
+    font = ImageFont.truetype(str(gothic), 24, index=0)
+    result = []
+    separator = "" if japanese else " "
+    body = separator.join(line.strip() for line in lines[2:])
+    for line in (lines[1].strip(), body):
+        while font.getlength(line) > 584:
+            end = 1
+            while end < len(line) and font.getlength(line[:end + 1]) <= 584:
+                end += 1
+            space = line.rfind(" ", 1, end + 1)
+            if space > 0:
+                end = space
+            result.append(line[:end])
+            line = line[end:].lstrip()
+        result.append(line)
+    return result
+
+
 for i, (title, notes, *_) in enumerate(data["songs"]):
     for prefix, name, lines in (("song", title, notes),
                                 ("enSong", themes[f"th08_{i+1:02d}"], comments[str(i+1)])):
-        add(f"{prefix}{i}", pc_text(name, 13, 316, 0xc0e0ff))
-        for j in range(8):
-            line = lines[j+1] if j+1 < len(lines) else ""
-            add(f"{prefix}Note{i*8+j}", pc_text(line, 13, 296, 0xffe0c0))
+        add(f"{prefix}{i}", pc_text(name, 13, 352, 0xc0e0ff))
+        wrapped = music_lines(lines, prefix == "song")
+        if len(wrapped) > 10:
+            raise ValueError(f"Music Room comment exceeds ten lines: {name}")
+        for j in range(10):
+            line = wrapped[j] if j < len(wrapped) else ""
+            add(f"{prefix}Note{i*10+j}", pc_text(line, 13, 296, 0xffe0c0))
 for key, (sheet, x, y, w, h) in data["rect"].items():
     if key == "r40":
         add("finalStats", image(sheet).crop((0, 0, 256, 204)))
@@ -132,31 +166,42 @@ for key, (sheet, x, y, w, h) in data["rect"].items():
     if key in ("t15", "t19", "t23", "t29", "t33", "t65", "t67", "t77", "t79", "t81", "t83", "t89"):
         add("option"+key[1:], image(sheet).crop((x,y,x+w,y+h)))
 
+# Keep each allocation small enough for fragmented linear memory. Pack the
+# two languages together so changing language does not require a second atlas.
+page_size = 512
+selection = ("selection", "pick_", "column", "side", "person", "portrait",
+             "jpTeam", "jpSolo", "promptJa", "arrow", "glyph")
 pages = []
 positions = {}
-for key, tile in sorted(tiles.items(), key=lambda item: -item[1].height):
-    if tile.width > 1022 or tile.height > 1022:
+shelves = []
+for key, tile in sorted(tiles.items(), key=lambda item: (not item[0].startswith(("glyph", "h0", "arrow")),
+                                                         not item[0].startswith(selection),
+                                                         -item[1].height, -item[1].width)):
+    if tile.width + 2 > page_size or tile.height + 2 > page_size:
         raise ValueError(key)
-    if not pages:
-        pages.append(Image.new("RGBA", (1024, 1024)))
-        x = y = 1
-        row = 0
-    if x + tile.width >= 1024:
-        x, y, row = 1, y + row + 2, 0
-    if y + tile.height >= 1024:
-        pages.append(Image.new("RGBA", (1024, 1024)))
-        x = y = 1
-        row = 0
-    pages[-1].paste(tile, (x, y))
-    positions[key] = (len(pages)-1, x, y, *tile.size)
-    row = max(row, tile.height)
-    x += tile.width + 2
+    for shelf in shelves:
+        if tile.height <= shelf[3] and shelf[1] + tile.width < page_size:
+            break
+    else:
+        y = shelves[-1][2] + shelves[-1][3] + 2 if shelves else 1
+        if not pages or y + tile.height >= page_size:
+            pages.append(Image.new("RGBA", (page_size, page_size)))
+            y = 1
+        shelf = [len(pages) - 1, 1, y, tile.height]
+        shelves.append(shelf)
+    page, x, y, height = shelf
+    pages[page].paste(tile, (x, y))
+    positions[key] = (page, x, y, *tile.size)
+    shelf[1] += tile.width + 2
 
 with output.open("w", encoding="ascii") as out:
     print("namespace UiArt { struct Tile { int page,x,y,w,h; };", file=out)
+    print(f"constexpr unsigned pageSize = {page_size};", file=out)
+    required = sorted({tile[0] for key, tile in positions.items() if key.startswith(selection)})
+    print("constexpr unsigned selectionPages[]{" + ",".join(map(str, required)) + "};", file=out)
     for key, values in sorted(positions.items()):
         print("constexpr Tile %s{%s};" % (key, ",".join(map(str,values))), file=out)
-    for prefix,count in (("portrait",8),("side",16),("saveJa",7),("saveUs",7),("arrow",4),("glyph",94),("spellRow",222),("pauseJa",9),("pauseUs",9),("promptJa",4),("song",21),("songNote",168),("enSong",21),("enSongNote",168),("enSpell",222),("enSpellRow",222),("column",8),("spell",222),("replayJa",5),("person",8),("jpTeam",4),("jpSolo",8),("pick_team",4),("pick_solo",8),
+    for prefix,count in (("portrait",8),("side",16),("saveJa",7),("saveUs",7),("arrow",4),("glyph",94),("spellRow",222),("pauseJa",9),("pauseUs",9),("promptJa",4),("song",21),("songNote",210),("enSong",21),("enSongNote",210),("enSpell",222),("enSpellRow",222),("column",8),("spell",222),("replayJa",5),("person",8),("jpTeam",4),("jpSolo",8),("pick_team",4),("pick_solo",8),
                          ("pick_teamName",4),("pick_jpTeamName",4),("pick_prompt",4),
                          ("pick_card",10),("pick_title",10),("pick_desc",10),
                          ("pick_modeTitle",4),("pick_modeDesc",4),("pick_modeCard",4),("pick_note",4)):
@@ -175,10 +220,18 @@ with output.open("w", encoding="ascii") as out:
     for start in range(0, len(hud), 64):
         print(",".join(map(str, hud[start:start+64])) + ",", file=out)
     print("};", file=out)
+    # RGBA4 collapses the dark material into a flat color with isolated dots.
+    abgr = np.asarray(strip)[:, :, ::-1]
+    tiled = abgr.reshape(4, 2, 2, 2, 64, 2, 2, 2, 4).transpose(0, 4, 1, 5, 2, 6, 3, 7, 8)
+    material_bytes = tiled.tobytes()
+    print("constexpr unsigned char hudMaterial[]{", file=out)
+    for start in range(0, len(material_bytes), 64):
+        print(",".join(map(str, material_bytes[start:start+64])) + ",", file=out)
+    print("};", file=out)
     for index, page in enumerate(pages):
         rgba = np.asarray(page,dtype=np.uint16) >> 4
         packed = sum(rgba[:,:,i] << (12-4*i) for i in range(4))
-        tiled = packed.reshape(128,2,2,2,128,2,2,2).transpose(0,4,1,5,2,6,3,7)
+        tiled = packed.reshape(page_size//8,2,2,2,page_size//8,2,2,2).transpose(0,4,1,5,2,6,3,7)
         compressed = zlib.compress(tiled.astype("<u2",copy=False).tobytes(), 9)
         print("constexpr unsigned char page%d[]={" % index,file=out)
         for start in range(0,len(compressed),64):

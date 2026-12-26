@@ -20,3 +20,12 @@ th08_restore_background_effect(BackgroundScript.cpp [=[    // Draw publishes the
 th08_restore_background_effect(GameplayScene.hpp
     "effect_system.spawn(62,position,1,0x20ffffff);"
     "effect_system.spawn(62,position,1,0x20ffffff)->layer=4;")
+
+# AdjustStageEffectDrawPosition (0x428310) freezes offsets during pause and
+# retry. UpdateTintedBossTrackingCameraParticle uses Background::stageTextVm.
+th08_restore_background_effect(EffectSpace.hpp
+    "any_boss,dialogue,transition;"
+    "any_boss,paused,retrying;")
+th08_restore_background_effect(GameplayScene.cpp
+    "environment.dialogue=dialogue.present();environment.transition=bool(globals.game_flags&0x60);environment.tint.d3dColor=i32(globals.spell_panel_color);"
+    "environment.paused=paused;environment.retrying=retrying;environment.tint=background.tint_vm.color1;")

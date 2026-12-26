@@ -20,6 +20,16 @@ struct MenuQuad {
       // Retained menu geometry can outlive an art page's VRAM/FCRAM storage.
       for(unsigned i=0;i<std::size(artPages);++i)
           if(resident==&artPages[i]) { resident=ArtPage(i); break; }
+      for (unsigned i = 0; i < std::size(backgrounds); ++i)
+        if (resident == &backgrounds[i]) {
+          resident = BackgroundSheet(i);
+          break;
+        }
+      for (unsigned i = 0; i < std::size(buttonSheets); ++i)
+        if (resident == &buttonSheets[i]) {
+          resident = ButtonSheet(i);
+          break;
+        }
       if(resident && resident->data)
         Batch::Image({resident, &region}, x + dx, y + dy, tint(colors[0]), w, h);
     }

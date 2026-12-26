@@ -27,6 +27,8 @@ python tools/package_cia.py build --makerom path/to/makerom.exe --bannertool pat
 ```
 
 The default build uses the pinned Prismriver submodule. To test a shared renderer change before updating that pin, pass `-DTH08_PRISMRIVER_SOURCE=<checkout>` to CMake. `TH08_PERF_TEST` is an opt-in replay profiling build; leave it off for packages.
+For the HOME Menu jingle, pass `--banner-audio path/to/title-jingle.wav` to the packager. Use up to three seconds of stereo PCM16 audio at 32 kHz.
+
 The CIA uses title ID `000400000F808000`. Build with makerom 0.18.4.
 
 Build the converter on Windows with Python, Pillow, NumPy, PyInstaller, and the .NET Framework 4 compiler. Pass a thtk 12 directory with `thdat.exe`, `thtk.dll`, and its notices, and a VGAudio directory with `VGAudio.dll` and its MIT notice:
@@ -34,3 +36,15 @@ Build the converter on Windows with Python, Pillow, NumPy, PyInstaller, and the 
 ```powershell
 python tools/build_converter.py --thtk path/to/thtk --vgaudio path/to/vgaudio --work path/to/work --dist path/to/dist
 ```
+
+## Converter resources for the CIA
+
+Install the 3DS JPEG, PNG and zlib portlibs. CMake fetches OpenDSP. For an offline build, set `FETCHCONTENT_SOURCE_DIR_OPENDSP` to the matching checkout.
+
+Run the desktop converter on the original Japanese game files first. Use its freshly generated assets folder to build the conversion index, audio parameters and supplemental resources. From the repository root, run this command before packaging the CIA.
+
+```sh
+python external/Prismriver/cmake/converter_resources.py 8 tools ORIGINAL_GAME_DIRECTORY CONVERTED_ASSETS_DIRECTORY build/converter/converter.bin
+```
+
+Use the same build directory for the CIA packager. The console checks each input against this index and verifies the converted files before moving the originals. Rebuild the index whenever the asset format or converter output changes.

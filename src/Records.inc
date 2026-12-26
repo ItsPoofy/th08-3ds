@@ -118,8 +118,8 @@ void DrawBoard(int level, int player) {
     char cells[7][24]{};
     std::snprintf(cells[0], 24, "%02d", i + 1);
     std::snprintf(cells[1], 24, "%.8s", entry.name);
-    std::snprintf(cells[2], 24, "%u",
-                  entry.score * 10 + std::clamp(int(entry.retries), 0, 9));
+    std::snprintf(cells[2], 24, "%llu",
+                  ScoreDisplay::Value(entry.score, entry.retries));
     std::snprintf(cells[3], 24, "%s",
                   entry.stage >= 99  ? "C"
                   : entry.stage == 8 ? "EX"

@@ -1,10 +1,13 @@
 #include "Menu.hpp"
 #include "Assets.hpp"
+#include "SaveTransaction.hpp"
 #include "PreparedTexture.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cerrno>
+#include <unistd.h>
 #include <dirent.h>
 #include <sys/stat.h>
 
@@ -105,6 +108,51 @@ std::vector<th08::u8> ReadDisk(const std::string &relative, unsigned limit, bool
     return data;
 }
 
+struct SaveFiles
+{
+    SaveTransaction::Info Stat(const std::string &path)
+    {
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0)
+            return {errno == ENOENT ? SaveTransaction::Kind::Missing : SaveTransaction::Kind::Error};
+        if (!S_ISREG(st.st_mode) || st.st_size < 0)
+            return {SaveTransaction::Kind::Other};
+        return {SaveTransaction::Kind::Regular, static_cast<std::uint64_t>(st.st_size)};
+    }
+    bool Read(const std::string &path, void *output, unsigned length)
+    {
+        const auto data = ReadDisk(path, length, false);
+        if (data.size() != length)
+            return false;
+        std::memcpy(output, data.data(), length);
+        return true;
+    }
+    bool Write(const std::string &path, const void *data, unsigned length)
+    {
+        auto *file = std::fopen(path.c_str(), "wb");
+        if (!file)
+            return false;
+        const bool written = std::fwrite(data, 1, length, file) == length;
+        const bool flushed = std::fflush(file) == 0;
+        const bool synced = flushed && fsync(fileno(file)) == 0;
+        const bool closed = std::fclose(file) == 0;
+        return written && flushed && synced && closed;
+    }
+    bool Move(const std::string &from, const std::string &to)
+    {
+        // libctru may delete an existing destination inside rename.
+        return Stat(from).kind == SaveTransaction::Kind::Regular &&
+               Stat(to).kind == SaveTransaction::Kind::Missing &&
+               std::rename(from.c_str(), to.c_str()) == 0;
+    }
+    bool Remove(const std::string &path)
+    {
+        const auto info = Stat(path);
+        return info.kind == SaveTransaction::Kind::Missing ||
+               (info.kind == SaveTransaction::Kind::Regular && std::remove(path.c_str()) == 0);
+    }
+};
+
 }
 
 bool Assets::Open()
@@ -121,7 +169,10 @@ std::vector<th08::u8> Assets::Read(const char *name)
 {
     auto path = Path(name);
     if (UserFile(path))
-        return ReadDisk(LocalPath(path), DataLimit, false);
+    {
+        SaveFiles files;
+        return ReadDisk(SaveTransaction::Readable(files, SaveTransaction::Paths(LocalPath(path))), DataLimit, false);
+    }
     const auto slash = path.rfind('/');
     const auto filename = path.substr(slash == std::string::npos ? 0 : slash+1);
     if (filename.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._-") != std::string::npos)
@@ -154,14 +205,8 @@ bool Assets::Write(const char *name, const th08::u8 *data, unsigned length)
     const auto path = Path(name);
     if (!UserFile(path) || length > DataLimit)
         return false;
-    const auto target = LocalPath(path);
-    const auto temporary = target + ".tmp";
-    auto *file = std::fopen(temporary.c_str(), "wb");
-    if (!file)
-        return false;
-    const bool written = std::fwrite(data, 1, length, file) == length;
-    const bool closed = std::fclose(file) == 0;
-    return written && closed && std::rename(temporary.c_str(), target.c_str()) == 0;
+    SaveFiles files;
+    return SaveTransaction::Write(files, SaveTransaction::Paths(LocalPath(path)), data, length);
 }
 
 std::vector<std::string> Assets::UserReplays() const

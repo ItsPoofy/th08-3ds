@@ -61,9 +61,9 @@ void MusicTop() {
   const float offset = 1 - std::min(musicAge, 30u) / 30.f;
   Tile(Art::musicLogo, 12, 12 - 44 * offset * offset, .5f);
   if (state.listing_offset > 0)
-    Cursor(372, 60, 1);
+    Cursor(386, 60, 1);
   if (state.listing_offset + 11 < state.count)
-    Cursor(372, 218, 3);
+    Cursor(386, 218, 3);
   for (int i = 0; i < 11; ++i) {
     const int song = state.listing_offset + i;
     if (song >= state.count || song >= int(std::size(Art::songList)))
@@ -86,8 +86,8 @@ void MusicBottom() {
   const auto &state = app->music.state;
   const int song = state.cursor;
   if (song >= 0 && song < int(std::size(Art::songList)) && state.unlocked[song])
-    for (int i = 0; i < 7; ++i)
-      Tile((options.japanese ? Art::songNoteList : Art::enSongNoteList)[song * 8 + i], 10, 17 + i * 17);
+    for (int i = 0; i < 10; ++i)
+      Tile((options.japanese ? Art::songNoteList : Art::enSongNoteList)[song * 10 + i], 10, 7 + i * 16);
   const auto playback = mixer->Position();
   const bool started = playingSong >= 0 && playback.duration > 0;
   Screen::Solid(73, 175, 0, 175, 8, Rgba(103, 84, 100, 255));

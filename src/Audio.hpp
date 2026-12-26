@@ -26,7 +26,8 @@ public:
     bool PlaySlot(int slot);
     bool PlayFile(const char *path);
     void StopMusic();
-    void Fade(float seconds, float target);
+    enum class FadeKind : th08::i32 { Out=1, In=2, PartialIn=3, PartialOut=4 };
+    void Fade(float seconds, FadeKind kind);
     void Pause(bool pause);
     struct Playback { float seconds, duration; bool paused; };
     Playback Position();
@@ -63,7 +64,8 @@ private:
     std::array<Buffer, 3> effectBuffers{};
     std::array<Sample, 36> samples{};
     std::array<Voice, 46> voices{};
-    std::array<float, 46> loudness{}, pans{};
+    std::array<float, 46> loudness{};
+    std::array<th08::i32, 46> pans{};
     std::array<const th08::BgmFormat *, 16> slots{};
     std::array<std::shared_ptr<Track>, 16> preparedTracks{};
     th08::SoundEffects effects{*this};
@@ -74,8 +76,20 @@ private:
     unsigned nextBlock = 0, musicSlot = 0, effectSlot = 0;
     u32 clearedAt = 0;
     bool ready = false, enabledMusic = true, paused = false, waitForDsp = false, needsPrime = false;
-    float musicVolume = 1, gain = 1, from = 1, to = 1;
-    unsigned fadeFrames = 0, fadeStep = 0;
+    float musicVolume = 1, gain = 1;
+    // Music and effects use independent sinks: the retail fade interpreter
+    // emits attenuation and stop events, not EffectChannel voice commands.
+    struct MusicFadeSink final : th08::AudioSink
+    {
+        explicit MusicFadeSink(Audio &owner) : owner(owner) {}
+        Audio &owner;
+        th08::i32 stop(th08::u32) override;
+        th08::i32 position(th08::u32, th08::u32) override { return 0; }
+        th08::i32 pan(th08::u32, th08::i32) override { return 0; }
+        th08::i32 volume(th08::u32, th08::i32 attenuation) override;
+        th08::i32 play(th08::u32, th08::u32, th08::u32) override { return 0; }
+    } musicFadeSink{*this};
+    th08::AudioFades musicFade{musicFadeSink};
 
     th08::i32 stop(th08::u32) override { return 0; }
     th08::i32 position(th08::u32, th08::u32) override { return 0; }

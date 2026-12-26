@@ -1,21 +1,14 @@
 # Adapt the portable copy only. Keep the title and supervisor state machines intact.
-function(menu_hook unit)
-    file(READ "${game}/${unit}.cpp" source)
-    set(index 1)
-    while(index LESS ARGC)
-        set(match "${ARGV${index}}")
-        math(EXPR index "${index}+1")
-        string(FIND "${source}" "${match}" at)
-        if(at LESS 0)
-            message(FATAL_ERROR "TH08 menu hook missing in ${unit}: ${match}")
-        endif()
-        string(REPLACE "${match}" "${ARGV${index}}" source "${source}")
-        math(EXPR index "${index}+1")
-    endwhile()
-    file(CONFIGURE OUTPUT "${game}/${unit}.cpp" CONTENT "#include <Menu.hpp>\n#include <Practice.hpp>\n${source}" @ONLY)
-endfunction()
+include("${CMAKE_CURRENT_LIST_DIR}/GeneratedSourcePatch.cmake")
 
-menu_hook(GameApplication
+th08_patch_generated(PlayerFrame.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
+    "if(!(position.y>=400))" [=[const auto& hud = Th08Ctr::Menu::options;
+    const bool stars = hud.layout == 0 && (hud.info == 1 || hud.info == 2);
+    const int right = stars ? 180 : 160;
+    if (!(position.y >= (stars ? 340 : 400)))]=]
+    "position.x<160" "position.x<right"
+    "position.x>160" "position.x>right")
+th08_patch_generated(GameApplication.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
     "ScoreFile score;score.decode(bytes.data(),bytes.size());"
     "ScoreFile score;score.decode(bytes.data(),bytes.size());results.scores.load(bytes.data(),bytes.size(),false);"
     "bool GameApplication::enter_title(bool replay_finished){"
@@ -36,7 +29,7 @@ menu_hook(GameApplication
         if(Th08Ctr::Practice::active && (s.target==6 || s.target==9 || s.target==12))s.target=1;
         ]=]
     "bool GameApplication::save_score(){" "bool GameApplication::save_score(){if(Th08Ctr::Practice::active)return true;")
-menu_hook(GuiFlow
+th08_patch_generated(GuiFlow.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
     "d.dialogue.message=-1;" "Th08Ctr::Menu::dialoguePanel=0;d.dialogue.message=-1;"
     "dialogue.update();" [=[dialogue.update();
     auto& panel = Th08Ctr::Menu::dialoguePanel;
@@ -46,8 +39,8 @@ menu_hook(GuiFlow
     ]=]
     [=[#include "GuiFlow.hpp"]=] [=[#include <algorithm>
 #include "GuiFlow.hpp"]=])
-menu_hook(Dialogue
-    "state.message=index;" [=[for(auto& width : Th08Ctr::Menu::lineWidths) width = 0;
+th08_patch_generated(Dialogue.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
+    "state.message=index;" [=[for(auto& rows : Th08Ctr::Menu::lineRows) rows = 0;
     for(auto& alpha : Th08Ctr::Menu::portraitAlpha) alpha = 255;
     Th08Ctr::Menu::speaker[0]=0;
     Th08Ctr::Menu::speaker[1]=2;
@@ -58,14 +51,15 @@ menu_hook(Dialogue
     ]=]
     "state.portraits[index].pendingInterrupt=args[2];"
     "state.portraits[index].pendingInterrupt=args[2];Th08Ctr::Menu::PortraitInterrupt(index,args[2]);"
-    "text_writer.draw(vm,TextAlignment::Left" [=[Th08Ctr::Menu::lineWidths[index] = std::strlen(text) * vm.fontWidth * .5f + 2;
-    text_writer.draw(vm,TextAlignment::Left]=]
-    "case MessageOpcode::Intro:" "case MessageOpcode::Intro:Th08Ctr::Menu::lineWidths[2]=0;"
+    "text_writer.draw(vm,TextAlignment::Left" [=[if (Th08Ctr::Menu::options.layout == 0) {
+#include <WrapDialogue.inc>
+    } else text_writer.draw(vm,TextAlignment::Left]=]
+    "case MessageOpcode::Intro:" "case MessageOpcode::Intro:Th08Ctr::Menu::lineRows[2]=Th08Ctr::Menu::lineRows[3]=0;"
     "i32 Dialogue::draw(){" [=[i32 Dialogue::draw(){
 #include <FieldDialogue.inc>
 ]=]
     "for(i32 first:{0,2})" "if(Th08Ctr::Menu::options.layout==1) for(i32 first:{0,2})")
-menu_hook(GameplayScene
+th08_patch_generated(GameplayScene.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
     "void GameplayScene::copy_enemy_name(i32 index){"
     "void GameplayScene::copy_enemy_name(i32 index){Th08Ctr::Menu::enemyName=index;"
     "scene.copy_enemy_name(EnemyNameAtlas::select(g.stage,bool(g.game_flags&0x4000),g.current_spell));"
@@ -75,11 +69,16 @@ menu_hook(GameplayScene
     }else scene.copy_enemy_name(EnemyNameAtlas::select(g.stage,bool(g.game_flags&0x4000),g.current_spell));]=]
     "recording_game=initialize_values&&!playing_replay;"
     "recording_game=initialize_values&&!playing_replay&&!Th08Ctr::Practice::active;")
-menu_hook(ResultView "const auto& history=spell<205?"
+th08_patch_generated(ResultView.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n" "const auto& history=spell<205?"
     "Th08Ctr::Menu::Record(i,spell,shot,record);const auto& history=spell<205?")
-menu_hook(ResultStatistics "record.game.attempts[12]?record.name"
+th08_patch_generated(ResultStatistics.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n" "record.game.attempts[12]?record.name"
     "(record.game.attempts[12]||record.practice.attempts[12])?record.name")
-menu_hook(TitleView "auto& vm=state.vms[i];"
+# The native selection layout supplies both complete screens. Running the
+# covered PC draw pass uploads a second set of character and difficulty art.
+th08_patch_generated(TitleView.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
+    "i32 TitleView::draw(){" "i32 TitleView::draw(){
+    if (Th08Ctr::Menu::SelectionVisible()) return 1;"
+    "auto& vm=state.vms[i];"
     "if(state.currentScreen==TitleCurrentScreen_StartMenu && i>=1 && i<=9)continue;auto& vm=state.vms[i];"
     "if(state.currentHelpTextVm)renderer" "if(state.currentScreen!=TitleCurrentScreen_StartMenu && state.currentHelpTextVm)renderer")
 
@@ -135,7 +134,7 @@ string(REPLACE "    bool has_instruction(" [=[
     void register_practice_instruction(u32 offset);
     bool has_instruction(]=] ecl "${ecl}")
 file(CONFIGURE OUTPUT "${game}/EclProgram.hpp" CONTENT "${ecl}" @ONLY)
-menu_hook(EclProgram "bool EclProgram::has_instruction(" [=[
+th08_patch_generated(EclProgram.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n" "bool EclProgram::has_instruction(" [=[
 void EclProgram::register_practice_instruction(u32 offset){
     if(offset>=storage.size() || storage.size()-offset<sizeof(EclInstruction))return;
     auto i=std::lower_bound(instruction_offsets.begin(),instruction_offsets.end(),offset);
@@ -143,19 +142,25 @@ void EclProgram::register_practice_instruction(u32 offset){
 }
 bool EclProgram::has_instruction(]=])
 
-menu_hook(SpellPresentation
+th08_patch_generated(SpellPresentation.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
     "for(i32 slot:{8,9})if(!text.draw(state.spell_vms[slot],TextAlignment::Right,0x00fff0f0,0,name))return false;"
     "for(i32 slot:{8,9})state.spell_vms[slot].visible=true;"
     "if(!text.draw(state.spell_vms[7],TextAlignment::Right,0x00fff0f0,0,name))return false;"
-    "if(!Th08Ctr::Menu::DrawSpellName(state.spell_vms[7],state.spell_number,state.spell_enemy_name_width))return false;"
+    [=[// Mokou's no-portrait cut-in is named by the original ECL callback,
+    // not by the currently active catalog entry.
+    if(style==1){
+        const char* announcement=Th08Ctr::Menu::options.japanese?name:"\"Resurrection\"";
+        if(!text.draw(state.spell_vms[7],TextAlignment::Right,0x00fff0f0,0,announcement))return false;
+        state.spell_enemy_name_width=name_width(announcement);
+    }else if(!Th08Ctr::Menu::DrawSpellName(state.spell_vms[7],state.spell_number,state.spell_enemy_name_width))return false;]=]
     "state.spell_enemy_name_width=name_width(name);" "")
-menu_hook(SpellDrawing
+th08_patch_generated(SpellDrawing.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
     "if(!v[7].visible)return true;" [=[if(!v[7].visible)return true;
     if(!Th08Ctr::Menu::options.boss){
         Th08Ctr::Menu::DrawModernTitle();
         return true;
     }]=])
-menu_hook(GuiView
+th08_patch_generated(GuiView.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
     [=[ascii.add_format({384,16,0},software(),"%.2d",seconds);]=]
     [=[if(Th08Ctr::Menu::options.boss)
         ascii.add_format({384,16,0},software(),"%.2d",seconds);
@@ -170,14 +175,14 @@ menu_hook(GuiView
     }]=]
     "rect(64,(number(gui.boss_life)" "if(Th08Ctr::Menu::options.boss){rect(64,(number(gui.boss_life)"
     "const u32 color=gui.spell_seconds>=" "}const u32 color=gui.spell_seconds>=")
-menu_hook(MusicRoom
+th08_patch_generated(MusicRoom.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
     "if(pressed(4097))" "if(pressed(4097)&&state.unlocked[state.cursor])"
     "if(pressed(16384))" "if(pressed(16384)&&state.unlocked[state.selected])"
     "state.count>10?state.count-10:0" "state.count>11?state.count-11:0"
     "state.listing_offset<=state.cursor-10)state.listing_offset=state.cursor-9"
     "state.listing_offset<=state.cursor-11)state.listing_offset=state.cursor-10")
 
-menu_hook(TitleReplays
+th08_patch_generated(TitleReplays.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
     "std::snprintf(state.replayFilePaths[count]" [=[
         if (metadata.shot_type >= 12 || metadata.difficulty >= 5 || metadata.spell_number >= 222)
             return;
@@ -190,7 +195,7 @@ menu_hook(TitleReplays
                 bytes.size() - offset < sizeof(ReplayStage)) return;
             ReplayStage summary;
             std::memcpy(&summary, bytes.data() + offset, sizeof(summary));
-            Th08Ctr::Menu::replayScores[count][stage] = summary.end_score * 10u;
+            Th08Ctr::Menu::replayScores[count][stage] = summary.end_score;
             playable = true;
         }
         if (!playable) return;
@@ -200,15 +205,15 @@ menu_hook(TitleReplays
     "state.cursor+=15" "state.cursor+=11"
     "if(state.cursor<0)state.cursor=9;" "if(state.cursor<0)state.cursor=8;")
 
-menu_hook(ResultSetup
+th08_patch_generated(ResultSetup.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
     "case RESULT_SCREEN_STATE_CHOOSING_CATEGORY:HandleCategorySelectScreen();break;"
     "case RESULT_SCREEN_STATE_CHOOSING_CATEGORY:if(Th08Ctr::Menu::RecordsBack())set_state(RESULT_SCREEN_STATE_EXITING);break;")
 
-menu_hook(UiMenus
+th08_patch_generated(UiMenus.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
     "for(auto& vm:s.sprites)if(vm.visible)renderer.draw_no_rotation(vm);" ""
     "for(i32 i=0;i<count;++i)if(s.sprites[i].visible)renderer.draw_no_rotation(s.sprites[i]);" "(void)count;")
 
-menu_hook(ResultKeyboard
+th08_patch_generated(ResultKeyboard.cpp "#include <Menu.hpp>\n#include <Practice.hpp>\n"
     "if(s.frameTimer==10){const i16 value=" [=[if(s.frameTimer==10){
         for(int i=0;i<15;++i){
             const auto data=actions.read_replay(i);

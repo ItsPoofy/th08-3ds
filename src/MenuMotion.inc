@@ -68,6 +68,25 @@ struct DisplayLayers {
   void Paint(Render &renderer, bool top) {
     const auto next = ActiveMenu();
     if (next.view == View::None) {
+      const bool legacySpellMenu = app && app->title.active() &&
+          (app->title.menus.state.currentScreen == th08::TitleCurrentScreen_SpellStageSelect ||
+           app->title.menus.state.currentScreen == th08::TitleCurrentScreen_SpellCardSelect ||
+           app->title.menus.state.currentScreen == th08::TitleCurrentScreen_CharacterSelectSpell);
+      // These live legacy title screens draw their own ANM presentation:
+      // they are not a gap between native menu owners.
+      if (legacySpellMenu) {
+        current = from = {View::None};
+        last.clear();
+        old.clear();
+        scores.clear();
+        lastScoreStart = oldScoreStart = 0;
+        frame = blockFrames = 0;
+        if (top)
+          PaintTop(renderer);
+        else
+          PaintBottom(renderer);
+        return;
+      }
       // The supervisor detaches the outgoing menu before the next one has
       // registered. Keep its last complete frame on both screens in that gap.
       if (app && !app->in_game() && !app->title.modal() &&
@@ -201,7 +220,12 @@ struct DisplayLayers {
       }
       if (practice > 0) {
         const auto &setupLayer = b == View::Setup ? last : old;
-        paint(setupLayer, 5, setupLayer.size(), 0, 0, practice);
+        const auto summaryStart = b == View::Setup ? lastScoreStart : oldScoreStart;
+        // Keep the selected profile with the portrait. The summary itself
+        // slides right into and out of the setup screen as in TH06.
+        paint(setupLayer, 5, summaryStart, 0, 0, practice);
+        paint(setupLayer, summaryStart, setupLayer.size(),
+              400 * (1 - practice), 0, practice);
       }
     } else if (panel) {
       const bool music = a == View::Music || b == View::Music;
@@ -246,6 +270,14 @@ struct DisplayLayers {
   }
 };
 DisplayLayers upper, lower;
+constexpr int openingFrames = 70;
+int openingRemaining = 0;
+
+void DrawOpeningFade(int width) {
+  if (openingRemaining > 0)
+    Screen::Solid(0, 0, 0, width, 240,
+                  Rgba(255, 255, 255, 255 * openingRemaining / openingFrames));
+}
 } // namespace
 static bool MotionBlocksInput() {
   return upper.current.view != View::None && upper.frame < upper.blockFrames && upper.current == ActiveMenu();
@@ -253,9 +285,23 @@ static bool MotionBlocksInput() {
 void Top(Render &renderer) {
   // The retail update can change screens between input and composition.
   SyncSelection(CurrentPick());
+  // The PC fade starts when the title is ready, before the input callback.
+  if (app && app->title.active() && !app->title.modal() && page == Prompt &&
+      app->title.menus.state.state == th08::TitleScreenState_Ready &&
+      app->title.menus.state.currentScreen == th08::TitleCurrentScreen_StartMenu)
+    visible = true;
+  if (visible) {
+    if (!titleTicks && page == Prompt)
+      openingRemaining = openingFrames;
+    ++titleTicks;
+  }
   upper.Paint(renderer, true);
+  DrawOpeningFade(400);
 }
 void Draw(Render &renderer) {
   lower.Paint(renderer, false);
   Bunbunmaru::Draw();
+  DrawOpeningFade(320);
+  if (openingRemaining > 0)
+    --openingRemaining;
 }

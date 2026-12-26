@@ -1,3 +1,4 @@
+#include "Menu.hpp"
 #include <cstdint>
 #include <array>
 #include <new>
@@ -124,12 +125,8 @@ bool IsSupplementalReadAhead(std::string_view name) {
         "textures/05c15a8809ec1e48", // face_yk00.anm, texture 7
         "textures/a43c6702a12af0ab", // loading00.anm, texture 0
     };
-    for(const auto token:portraits)
-        if(name.starts_with(token)){
-            const auto suffix=name.substr(token.size());
-            return suffix==".p8t" || suffix=="s.p8t";
-        }
-    return false;
+    return std::any_of(std::begin(portraits), std::end(portraits),
+                       [&](auto token) { return MatchesPreparedTexture(name, token); });
 }
 bool IsSpellReadAhead(std::string_view name){
     static constexpr std::string_view candidates[]={
@@ -165,8 +162,8 @@ bool IsSpellReadAhead(std::string_view name){
         "textures/07d4cf6d0f2d1e3b", // face_st07.anm
         "textures/047fa6e2575156c2", // face_st08.anm
     };
-    for(const auto token:candidates)if(name.starts_with(token)){const auto suffix=name.substr(token.size());return suffix==".p8t"||suffix=="s.p8t";}
-    return false;
+    return std::any_of(std::begin(candidates), std::end(candidates),
+                       [&](auto token) { return MatchesPreparedTexture(name, token); });
 }
 bool IsTransientStageReadAhead(std::string_view name){
     static constexpr std::string_view candidates[]={
@@ -214,8 +211,8 @@ bool IsTransientStageReadAhead(std::string_view name){
         "textures/291ebe1c0b0ab966", // stg7enm.anm texture 1
         "textures/d56dcb5f8584ac13", // stg7bg.anm texture 3
     };
-    for(const auto token:candidates)if(name.starts_with(token)){const auto suffix=name.substr(token.size());return suffix==".p8t"||suffix=="s.p8t";}
-    return false;
+    return std::any_of(std::begin(candidates), std::end(candidates),
+                       [&](auto token) { return MatchesPreparedTexture(name, token); });
 }
 bool IsLateDialogueReadAhead(std::string_view name){
     // Measured first-use file reads in original Stage 1/2 dialogue sequences.
@@ -236,8 +233,8 @@ bool IsLateDialogueReadAhead(std::string_view name){
         "textures/f9c2739654dad9d6",
         "textures/991759362934b2eb",
     };
-    for(auto token:candidates)if(name.starts_with(token)){const auto suffix=name.substr(token.size());return suffix==".p8t"||suffix=="s.p8t";}
-    return false;
+    return std::any_of(std::begin(candidates), std::end(candidates),
+                       [&](auto token) { return MatchesPreparedTexture(name, token); });
 }
 bool IsMeasuredStageReadAhead(std::string_view name,unsigned stage){
     // Stage-specific measured first-use file reads. The wildcard is used only
@@ -258,12 +255,11 @@ bool IsMeasuredStageReadAhead(std::string_view name,unsigned stage){
         {"textures/77be23f929fd4a09", 32u}, // face_mr00.anm #8
         {"textures/050b334b33f7376f", 8u}, // face_st04a.anm #7
     };
-    for(const auto& entry:candidates)if(name.starts_with(entry.token)){
-        const auto suffix=name.substr(entry.token.size());
-        return (suffix==".p8t"||suffix=="s.p8t") &&
-               (stage==~0u || (stage<32u && (entry.stages&(1u<<stage))));
-    }
-    return false;
+    return std::any_of(std::begin(candidates), std::end(candidates),
+        [&](const auto &entry) {
+            return MatchesPreparedTexture(name, entry.token) &&
+                   (stage == ~0u || (stage < 32u && (entry.stages & (1u << stage))));
+        });
 }
 namespace {
 struct PreparedCacheItem {
@@ -274,8 +270,11 @@ struct PreparedCacheItem {
     u64 stamp=0;
     bool supplemental=false;
 };
-std::array<PreparedCacheItem,32> preparedCache{},spellPreparedCache{},transientPreparedCache{},dialoguePreparedCache{};
-unsigned preparedBytes=0,spellPreparedBytes=0,transientPreparedBytes=0,dialoguePreparedBytes=0,measuredStageBytes=0;
+using PreparedCache = std::array<PreparedCacheItem, 32>;
+PreparedCache preparedCache{}, spellPreparedCache{}, transientPreparedCache{},
+              dialoguePreparedCache{};
+unsigned preparedBytes = 0, spellPreparedBytes = 0, transientPreparedBytes = 0;
+unsigned dialoguePreparedBytes = 0, measuredStageBytes = 0;
 constexpr unsigned DialoguePreparedBudget=2*1024*1024;
 constexpr unsigned MeasuredStageBudget=1536*1024;
 // Additional mid-stage assets have their own bounded, optional working set.
@@ -290,76 +289,128 @@ constexpr unsigned SpellHeapReserve=8*1024*1024;
 u64 preparedStamp=0;
 // Cache already-tiled bytes in the normal heap, not in scarce linear memory.
 constexpr unsigned PreparedCacheBudget=3*1024*1024;
-PreparedCacheItem *FindPrepared(const th08::TexturePixels &image) {
-    auto& cache=(IsLateDialogueReadAhead(image.prepared)||IsMeasuredStageReadAhead(image.prepared,~0u))?dialoguePreparedCache:IsTransientStageReadAhead(image.prepared)?transientPreparedCache:IsSpellReadAhead(image.prepared)?spellPreparedCache:preparedCache;
-    for(auto &slot:cache)
-        if(slot.data && slot.name==image.prepared && slot.header.width==image.width &&
-           slot.header.height==image.height && slot.header.format==image.format)
+enum class CacheKind { Regular, Spell, Transient, Dialogue, MeasuredStage };
+
+struct CachePolicy
+{
+    PreparedCache &entries;
+    unsigned &usedBytes;
+    unsigned budget;
+    CacheKind kind;
+
+    bool Dialogue() const
+    {
+        return kind == CacheKind::Dialogue || kind == CacheKind::MeasuredStage;
+    }
+
+    bool ConsumeAfterUpload() const { return kind != CacheKind::Regular; }
+};
+
+CachePolicy PreparedPolicy(std::string_view name)
+{
+    // Measured stage assets share dialogue slots, but not its byte budget.
+    if (IsMeasuredStageReadAhead(name, ~0u))
+        return {dialoguePreparedCache, measuredStageBytes, MeasuredStageBudget,
+                CacheKind::MeasuredStage};
+    if (IsLateDialogueReadAhead(name))
+        return {dialoguePreparedCache, dialoguePreparedBytes, DialoguePreparedBudget,
+                CacheKind::Dialogue};
+    if (IsTransientStageReadAhead(name))
+        return {transientPreparedCache, transientPreparedBytes, TransientPreparedBudget,
+                CacheKind::Transient};
+    if (IsSpellReadAhead(name))
+        return {spellPreparedCache, spellPreparedBytes, SpellPreparedBudget, CacheKind::Spell};
+    return {preparedCache, preparedBytes, PreparedCacheBudget, CacheKind::Regular};
+}
+
+PreparedCacheItem *FindPrepared(const th08::TexturePixels &image, PreparedCache &cache)
+{
+    for (auto &slot : cache)
+        if (slot.data && slot.name == image.prepared && slot.header.width == image.width &&
+            slot.header.height == image.height && slot.header.format == image.format)
             return &slot;
     return nullptr;
 }
-File OpenPrepared(const th08::TexturePixels &image) {
+
+File OpenPrepared(const th08::TexturePixels &image)
+{
     File input;
     if (recentRead.file && recentRead.name == image.prepared) {
-        input=std::move(recentRead.file);
-        if(std::fseek(input.get(),0,SEEK_SET)!=0) input.reset();
+        input = std::move(recentRead.file);
+        if (std::fseek(input.get(), 0, SEEK_SET) != 0)
+            input.reset();
     }
-    if(!input) input.reset(std::fopen((std::string(PreparedRoot)+image.prepared).c_str(),"rb"));
+    if (!input)
+        input.reset(std::fopen((std::string(PreparedRoot) + image.prepared).c_str(), "rb"));
     return input;
 }
 }
-void ClearLateDialogueReadAhead(){
-    for(auto& entry:dialoguePreparedCache)entry={};
-    dialoguePreparedBytes=0;
-    measuredStageBytes=0;
+
+void ClearLateDialogueReadAhead()
+{
+    for (auto &entry : dialoguePreparedCache)
+        entry = {};
+    dialoguePreparedBytes = 0;
+    measuredStageBytes = 0;
 }
-void CachePreparedTexture(const th08::TexturePixels &image) {
-    if(auto *slot=FindPrepared(image)){slot->stamp=++preparedStamp;return;}
-    File input=OpenPrepared(image);
-    Header h{};
-    if(!input || !ReadHeader(input.get(),h) || h.width!=image.width || h.height!=image.height || h.format!=image.format)
+
+void CachePreparedTexture(const th08::TexturePixels &image)
+{
+    const auto policy = PreparedPolicy(image.prepared);
+    if (auto *slot = FindPrepared(image, policy.entries)) {
+        slot->stamp = ++preparedStamp;
         return;
-    const unsigned size=h.paddedWidth*h.paddedHeight*th08::TexturePixels::describe(h.format).bytes;
-    const bool measured=IsMeasuredStageReadAhead(image.prepared,~0u);
-    const bool dialogue=IsLateDialogueReadAhead(image.prepared)||measured;
-    const bool spell=IsSpellReadAhead(image.prepared);
-    const bool transient=IsTransientStageReadAhead(image.prepared);
-    auto& cache=dialogue?dialoguePreparedCache:transient?transientPreparedCache:spell?spellPreparedCache:preparedCache;
-    auto& usedBytes=measured?measuredStageBytes:dialogue?dialoguePreparedBytes:transient?transientPreparedBytes:spell?spellPreparedBytes:preparedBytes;
-    const unsigned budget=measured?MeasuredStageBudget:dialogue?DialoguePreparedBudget:transient?TransientPreparedBudget:spell?SpellPreparedBudget:PreparedCacheBudget;
-    if(size>budget) return;
-    const bool supplemental=!dialogue&&!transient&&!spell&&IsSupplementalReadAhead(image.prepared);
-
-    PreparedCacheItem *slot=nullptr;
-    for(;;){
-        PreparedCacheItem *oldest=nullptr;
-        for(auto &entry:cache){
-            if(!entry.data)slot=&entry;
-            else if(!oldest || (entry.supplemental!=oldest->supplemental ? entry.supplemental : entry.stamp<oldest->stamp))
-                oldest=&entry;
-
-        }
-        if(slot && usedBytes+size<=budget)break;
-        // Supplemental portraits must not evict the established stage working set.
-        if(dialogue||!oldest || (supplemental&&!oldest->supplemental))return;
-        usedBytes-=oldest->size;
-        *oldest={};
-        slot=oldest;
     }
-    if(dialogue||spell||transient){
+    File input = OpenPrepared(image);
+    Header header{};
+    if (!input || !ReadHeader(input.get(), header) || header.width != image.width ||
+        header.height != image.height || header.format != image.format)
+        return;
+    const unsigned size = header.paddedWidth * header.paddedHeight *
+                          th08::TexturePixels::describe(header.format).bytes;
+    auto &cache = policy.entries;
+    auto &usedBytes = policy.usedBytes;
+    const unsigned budget = policy.budget;
+    if (size > budget)
+        return;
+    const bool supplemental = policy.kind == CacheKind::Regular &&
+                              IsSupplementalReadAhead(image.prepared);
+
+    PreparedCacheItem *slot = nullptr;
+    for (;;) {
+        PreparedCacheItem *oldest = nullptr;
+        for (auto &entry : cache) {
+            if (!entry.data)
+                slot = &entry;
+            else if (!oldest || (entry.supplemental != oldest->supplemental ?
+                                 entry.supplemental : entry.stamp < oldest->stamp))
+                oldest = &entry;
+        }
+        if (slot && usedBytes + size <= budget)
+            break;
+        // Supplemental portraits must not evict the established stage working set.
+        if (policy.Dialogue() || !oldest || (supplemental && !oldest->supplemental))
+            return;
+        usedBytes -= oldest->size;
+        *oldest = {};
+        slot = oldest;
+    }
+    if (policy.ConsumeAfterUpload()) {
         const auto heap=mallinfo();
-        const unsigned total=envGetHeapSize();
+        const unsigned total = envGetHeapSize();
         // Optional cache is disabled on memory-constrained environments;
         // never consume the original cache or a runtime heap reserve.
-        if(heap.uordblks<0||unsigned(heap.uordblks)>total||
-           total-unsigned(heap.uordblks)<size+SpellHeapReserve)return;
+        if (heap.uordblks < 0 || unsigned(heap.uordblks) > total ||
+            total - unsigned(heap.uordblks) < size + SpellHeapReserve)
+            return;
     }
     std::unique_ptr<u8[]> data(new(std::nothrow) u8[size]);
-
-    if(!data || std::fread(data.get(),1,size,input.get())!=size)return;
-    *slot={image.prepared,h,std::move(data),size,++preparedStamp,supplemental};
-    usedBytes+=size;
-    if(dialogue)TouhouCtr::Log::Texture("DIALOGUE GATE cached name=%s bytes=%u total=%u",image.prepared.c_str(),size,usedBytes);
+    if (!data || std::fread(data.get(), 1, size, input.get()) != size)
+        return;
+    *slot = {image.prepared, header, std::move(data), size, ++preparedStamp, supplemental};
+    usedBytes += size;
+    if (policy.Dialogue())
+        TouhouCtr::Log::Texture("DIALOGUE GATE cached name=%s bytes=%u total=%u",image.prepared.c_str(),size,usedBytes);
 }
 static void CopyPreparedBlocks(void* destination,const void* source,std::size_t size) noexcept
 {
@@ -385,51 +436,90 @@ static void CopyPreparedBlocks(void* destination,const void* source,std::size_t 
 #endif
     if(size)std::memcpy(out,in,size);
 }
-bool UploadPreparedTexture(C3D_Tex &texture, const th08::TexturePixels &image)
+static bool AllocateTexture(bool reclaim, C3D_Tex *texture, unsigned width, unsigned height, GPU_TEXCOLOR format)
 {
-    if(auto *slot=FindPrepared(image)) {
+    while (!C3D_TexInit(texture, width, height, format))
+    {
+        if (!reclaim || !Menu::ReleaseIdleArtPage())
+            return false;
+    }
+    return true;
+}
+
+// stg1bg.anm sprite 0 repeats rows 1..254. Row 1 contains a dark fringe.
+// Blend the opposing edges on upload, leaving the source file and other sprites intact.
+template <typename Pixel>
+static void JoinStageOneGround(Pixel *pixels)
+{
+    constexpr unsigned bits = sizeof(Pixel) * 2;
+    constexpr unsigned mask = (1u << bits) - 1;
+    for (unsigned x = 0; x < 256; ++x) {
+        auto row = [&](unsigned y) -> Pixel& {
+            return pixels[TouhouCtr::TexelOffset(x, y, 512)];
+        };
+        row(1) = row(2);
+        for (unsigned i = 0; i < 8; ++i) {
+            Pixel &top = row(1 + i), &bottom = row(254 - i);
+            auto blend = [i](unsigned a, unsigned b) {
+                unsigned result = 0;
+                for (unsigned shift = 0; shift < 4 * bits; shift += bits) {
+                    const unsigned first = (a >> shift) & mask;
+                    const unsigned second = (b >> shift) & mask;
+                    result |= ((first * (8 + i) + second * (8 - i) + 8) / 16) << shift;
+                }
+                return Pixel(result);
+            };
+            const Pixel original = top;
+            top = blend(original, bottom);
+            bottom = blend(bottom, original);
+        }
+        row(0) = row(1);
+        row(255) = row(254);
+    }
+}
+
+static void FinishPreparedUpload(C3D_Tex &texture, std::string_view name)
+{
+    if (texture.width == 512 && texture.height == 512) {
+        if (name == "textures/7cc960100598492b.p8t" && texture.fmt == GPU_RGBA8)
+            JoinStageOneGround(static_cast<u32 *>(texture.data));
+        else if (name == "textures/7cc960100598492bs.p8t" && texture.fmt == GPU_RGBA4)
+            JoinStageOneGround(static_cast<u16 *>(texture.data));
+    }
+    C3D_TexFlush(&texture);
+}
+
+bool UploadPreparedTexture(C3D_Tex &texture, const th08::TexturePixels &image, bool reclaim)
+{
+    const auto policy = PreparedPolicy(image.prepared);
+    if (auto *slot = FindPrepared(image, policy.entries)) {
         slot->stamp=++preparedStamp;
-        if(!C3D_TexInit(&texture,slot->header.paddedWidth,slot->header.paddedHeight,GpuFormat(slot->header.format)))
+        if(!AllocateTexture(reclaim, &texture,slot->header.paddedWidth,slot->header.paddedHeight,GpuFormat(slot->header.format)))
             return false;
         if(texture.size!=slot->size){
             C3D_TexDelete(&texture);texture={};return false;
         }
         CopyPreparedBlocks(texture.data,slot->data.get(),slot->size);
-        C3D_TexFlush(&texture);
-        const bool measured=IsMeasuredStageReadAhead(image.prepared,~0u);
-        if(IsLateDialogueReadAhead(image.prepared)||measured){
-            TouhouCtr::Log::Texture("DIALOGUE GATE consumed name=%s bytes=%u",image.prepared.c_str(),slot->size);
-            (measured?measuredStageBytes:dialoguePreparedBytes)-=slot->size;
-            *slot={};
-        }else if(IsTransientStageReadAhead(image.prepared)){
-            transientPreparedBytes-=slot->size;
-            *slot={};
-        }else if(IsSpellReadAhead(image.prepared)){
-            spellPreparedBytes-=slot->size;
-            *slot={};
+        FinishPreparedUpload(texture, image.prepared);
+        if (policy.ConsumeAfterUpload()) {
+            if (policy.Dialogue())
+                TouhouCtr::Log::Texture("DIALOGUE GATE consumed name=%s bytes=%u", image.prepared.c_str(), slot->size);
+            policy.usedBytes -= slot->size;
+            *slot = {};
         }
         return true;
     }
-    File input;
-
-    if (recentRead.file && recentRead.name == image.prepared)
-    {
-        input = std::move(recentRead.file);
-        if (std::fseek(input.get(), 0, SEEK_SET) != 0)
-            input.reset();
-    }
-    if (!input)
-        input.reset(std::fopen((std::string(PreparedRoot) + image.prepared).c_str(), "rb"));
+    File input = OpenPrepared(image);
     if (!input)
         return false;
     Header h{};
     bool ok = ReadHeader(input.get(), h) && h.width == image.width && h.height == image.height && h.format == image.format &&
-        C3D_TexInit(&texture, h.paddedWidth, h.paddedHeight, GpuFormat(h.format));
+        AllocateTexture(reclaim, &texture, h.paddedWidth, h.paddedHeight, GpuFormat(h.format));
     if (ok)
     {
         ok = std::fread(texture.data, 1, texture.size, input.get()) == texture.size;
         if (ok)
-            C3D_TexFlush(&texture);
+            FinishPreparedUpload(texture, image.prepared);
         else
         {
             C3D_TexDelete(&texture);
@@ -468,13 +558,13 @@ static bool TileArgb4444Pairs(C3D_Tex& texture, const th08::TexturePixels& image
     return true;
 }
 
-bool UploadGeneratedTexture(C3D_Tex &texture, const th08::TexturePixels &image)
+bool UploadGeneratedTexture(C3D_Tex &texture, const th08::TexturePixels &image, bool reclaim)
 {
     const auto bytes = th08::TexturePixels::describe(image.format).bytes;
     const auto gpu = GpuFormat(image.format);
     if (!image.width || !image.height || image.width > 1024 || image.height > 1024 ||
         image.pixels.size() != image.width*image.height*bytes || gpu == GPU_TEXCOLOR(0xff) ||
-        !C3D_TexInit(&texture, std::bit_ceil(std::max(8u, image.width)),
+        !AllocateTexture(reclaim, &texture, std::bit_ceil(std::max(8u, image.width)),
                      std::bit_ceil(std::max(8u, image.height)), gpu))
         return false;
     bool written=false;

@@ -22,8 +22,28 @@ RETAIL = {
 }
 VERSION = "th08-assets-1"
 BLOCK = 14336
-FMT = struct.Struct("<16siiiiHHIIHHH")
-PICA = struct.Struct("<4s6I")
+SOUNDTRACK_FORMAT_RECORD = struct.Struct("<16siIiiHHIIHHH")
+SOUNDTRACK_FORMAT_STRIDE = 52
+NDSP_HEADER = struct.Struct("<7I")
+NDSP_COEFFICIENT_BYTES = 64
+NDSP_BLOCK_RECORD_BYTES = 24
+DSP_SAMPLES_PER_FRAME = 14
+DSP_BYTES_PER_FRAME = 8
+STEREO_PCM_FRAME_BYTES = 4
+
+# Version 3 ANM entry layout. Header words are indices in the 16-word record;
+# the texture-present flag and next-entry byte offset are fields within it.
+ANM_HEADER = struct.Struct("<16I")
+ANM_FORMAT_WORD = 5
+ANM_VERSION_WORD = 10
+ANM_TEXTURE_OFFSET_WORD = 12
+ANM_NEXT_ENTRY_WORD = 14
+ANM_TEXTURE_PRESENT_OFFSET = 52
+ANM_NEXT_ENTRY_OFFSET = 56
+ANM_TEXTURE_HEADER = struct.Struct("<4sHHHHI")
+ANM_TEXTURE_FORMATS = {1: 21, 3: 23, 5: 26}
+PICA_TEXTURE_MAX = 1024
+PREPARED_TEXTURE_HEADER = struct.Struct("<4s6I")
 MORTON = tuple(
     sum((((x >> bit) & 1) << (bit * 2)) | (((y >> bit) & 1) << (bit * 2 + 1)) for bit in range(3))
     for y in range(8) for x in range(8)
@@ -53,20 +73,20 @@ def tile(pixels, width, height):
 
 def texture(path, width, height, format_id, source, keep_cpu=False):
     dtype = "<u4" if format_id == 21 else "<u2"
-    p = np.frombuffer(source, dtype=dtype)
-    if p.size != width * height or width > 1024 or height > 1024 or min(width, height) < 1:
+    source_pixels = np.frombuffer(source, dtype=dtype)
+    if source_pixels.size != width * height or width > PICA_TEXTURE_MAX or height > PICA_TEXTURE_MAX or min(width, height) < 1:
         raise ValueError(f"Invalid texture dimensions in {path.name}")
     if format_id == 21:
-        gpu = ((p << 8) | (p >> 24)).astype(dtype, copy=False)
+        gpu = ((source_pixels << 8) | (source_pixels >> 24)).astype(dtype, copy=False)
     elif format_id == 26:
-        gpu = ((p << 4) | (p >> 12)).astype(dtype, copy=False)
+        gpu = ((source_pixels << 4) | (source_pixels >> 12)).astype(dtype, copy=False)
     elif format_id == 23:
-        gpu = p
+        gpu = source_pixels
     else:
         raise ValueError(f"Unsupported texture format {format_id}")
-    pw, ph, tiled = tile(gpu, width, height)
+    padded_width, padded_height, tiled = tile(gpu, width, height)
     with path.open("wb") as out:
-        out.write(PICA.pack(b"P8TX", width, height, format_id, pw, ph, len(source) if keep_cpu else 0))
+        out.write(PREPARED_TEXTURE_HEADER.pack(b"P8TX", width, height, format_id, padded_width, padded_height, len(source) if keep_cpu else 0))
         out.write(tiled)
         if keep_cpu:
             out.write(source)
@@ -79,54 +99,68 @@ def image(path, output):
     texture(output / (path.name.lower() + ".p8t"), rgba.shape[1], rgba.shape[0], 21, bgra)
 
 
+def resize_oversized_argb4444(pixels, width, height):
+    # These spell atlases exceed PICA's texture limit. The ANM scale factors
+    # preserve their original extent while the offline converter downsizes them.
+    packed_pixels = np.frombuffer(pixels, dtype="<u2").reshape(height, width)
+    rgba = np.stack([(packed_pixels >> shift & 15) * 17 for shift in (8, 4, 0, 12)],
+                    axis=-1).astype(np.uint8)
+    factor = max(width, height) // PICA_TEXTURE_MAX
+    width, height = width // factor, height // factor
+    resized = np.asarray(Image.fromarray(rgba).resize((width, height), Image.Resampling.BOX),
+                         dtype=np.uint16)
+    channels = (resized * 15 + 127) // 255
+    packed = ((channels[..., 3] << 12) | (channels[..., 0] << 8) |
+              (channels[..., 1] << 4) | channels[..., 2])
+    return packed.astype("<u2").tobytes(), width, height
+
+
+def reduce_argb8888_to_argb4444(pixels):
+    packed_pixels = np.frombuffer(pixels, dtype="<u4")
+    reduced = np.zeros(packed_pixels.size, dtype="<u2")
+    for component in range(4):
+        channel = (packed_pixels >> (component * 8)) & 255
+        reduced |= (((channel * 15 + 127) // 255) << (component * 4)).astype("<u2")
+    return reduced.tobytes()
+
+
 def animation(path, output, textures):
     data = path.read_bytes()
     converted = bytearray()
     offset = 0
     entry_id = 0
     while offset < len(data):
-        w = struct.unpack_from("<16I", data, offset)
-        advance = w[14]
+        header = ANM_HEADER.unpack_from(data, offset)
+        advance = header[ANM_NEXT_ENTRY_WORD]
         end = offset + advance if advance else len(data)
-        if w[10] != 3 or not offset+64 <= end <= len(data):
+        if header[ANM_VERSION_WORD] != 3 or not offset + ANM_HEADER.size <= end <= len(data):
             raise ValueError(f"Invalid TH08 animation entry in {path.name}")
-        if data[offset+52]:
-            tex_offset = offset + w[12]
-            magic, _, format_id, width, height, size = struct.unpack_from("<4sHHHHI", data, tex_offset)
-            pixel_end = tex_offset + 16 + size
-            format_map = {1: 21, 3: 23, 5: 26}
-            if magic != b"THTX" or format_id != w[5] or format_id not in format_map or pixel_end > end:
+        if data[offset + ANM_TEXTURE_PRESENT_OFFSET]:
+            texture_offset = offset + header[ANM_TEXTURE_OFFSET_WORD]
+            magic, _, format_id, width, height, size = ANM_TEXTURE_HEADER.unpack_from(data, texture_offset)
+            pixel_start = texture_offset + ANM_TEXTURE_HEADER.size
+            pixel_end = pixel_start + size
+            if (magic != b"THTX" or format_id != header[ANM_FORMAT_WORD] or
+                    format_id not in ANM_TEXTURE_FORMATS or pixel_end > end):
                 raise ValueError(f"Unexpected embedded texture in {path.name}")
             if any(data[pixel_end:end]):
                 raise ValueError(f"Animation texture is not the final record in {path.name}")
             key = hashlib.sha256(f"{path.name.lower()}:{entry_id}".encode("ascii")).hexdigest()[:16]
-            retain = path.name.lower() == "front.anm"
-            pixels = data[tex_offset+16:pixel_end]
-            if max(width, height) > 1024:
+            retain_cpu_pixels = path.name.lower() == "front.anm"
+            pixels = data[pixel_start:pixel_end]
+            if max(width, height) > PICA_TEXTURE_MAX:
                 if format_id != 5:
                     raise ValueError(f"Unexpected oversized texture in {path.name}")
-                # These spell atlases exceed PICA's 1024-pixel limit. Preserve
-                # their extent through the original ANM texture scale factors.
-                p = np.frombuffer(pixels, dtype="<u2").reshape(height, width)
-                rgba = np.stack([(p >> shift & 15)*17 for shift in (8, 4, 0, 12)], axis=-1).astype(np.uint8)
-                factor = max(width, height) // 1024
-                width, height = width//factor, height//factor
-                data16 = np.asarray(Image.fromarray(rgba).resize((width, height), Image.Resampling.BOX), dtype=np.uint16)
-                data16 = (data16*15+127)//255
-                packed = (data16[..., 3]<<12)|(data16[..., 0]<<8)|(data16[..., 1]<<4)|data16[..., 2]
-                pixels = packed.astype("<u2").tobytes()
-            texture(textures / (key + ".p8t"), width, height, format_map[format_id], pixels, retain)
+                pixels, width, height = resize_oversized_argb4444(pixels, width, height)
+            texture(textures / (key + ".p8t"), width, height, ANM_TEXTURE_FORMATS[format_id],
+                    pixels, retain_cpu_pixels)
             if format_id == 1:
-                p = np.frombuffer(pixels, dtype="<u4")
-                reduced = np.zeros(p.size, dtype="<u2")
-                for component in range(4):
-                    channel = (p >> (component * 8)) & 255
-                    reduced |= (((channel * 15 + 127)//255) << (component * 4)).astype("<u2")
-                texture(textures / (key + "s.p8t"), width, height, 26, reduced.tobytes(), retain)
-            entry = bytearray(data[offset:tex_offset])
-            entry.extend(struct.pack("<4sHHHHI", b"THTX", 0x3843, format_id, width, height, 16))
+                reduced = reduce_argb8888_to_argb4444(pixels)
+                texture(textures / (key + "s.p8t"), width, height, 26, reduced, retain_cpu_pixels)
+            entry = bytearray(data[offset:texture_offset])
+            entry.extend(ANM_TEXTURE_HEADER.pack(b"THTX", 0x3843, format_id, width, height, 16))
             entry.extend(key.encode("ascii"))
-            struct.pack_into("<I", entry, 56, len(entry) if advance else 0)
+            struct.pack_into("<I", entry, ANM_NEXT_ENTRY_OFFSET, len(entry) if advance else 0)
             converted.extend(entry)
         else:
             converted.extend(data[offset:end])
@@ -167,25 +201,69 @@ def sound(path, output):
     (output / (path.stem.lower() + ".pcm")).write_bytes(struct.pack("<4sIII", b"PCM3", rate, channels, frames) + pcm)
 
 
+def soundtrack_entries(directory, fmt_path):
+    descriptions = fmt_path.read_bytes()
+    limit = (directory / "thbgm.dat").stat().st_size
+    entries = {}
+    terminated = False
+    for record_offset in range(0, len(descriptions), SOUNDTRACK_FORMAT_STRIDE):
+        if not descriptions[record_offset]:
+            terminated = True
+            break
+        if len(descriptions) - record_offset < SOUNDTRACK_FORMAT_STRIDE:
+            raise ValueError("Truncated soundtrack format table")
+        name, start, preload, loop, total, tag, channels, rate, byte_rate, align, bits, _ = SOUNDTRACK_FORMAT_RECORD.unpack_from(descriptions, record_offset)
+        name = name.split(b"\0", 1)[0].decode("ascii")
+        if not re.fullmatch(r"th08_\d\d[a-z]?\.wav", name) or name in entries:
+            raise ValueError(f"Invalid soundtrack name: {name}")
+        if (tag, channels, align, bits) != (1, 2, 4, 16) or not 8000 <= rate <= 48000 or byte_rate != rate * align:
+            raise ValueError(f"Unsupported soundtrack format: {name}")
+        if not 0 <= loop < total or preload < total or start < 16 or start+total > limit or any(x%4 for x in (start, loop, total)):
+            raise ValueError(f"Invalid sample bounds for {name}")
+        entries[name] = (start, loop, total, rate)
+    if not terminated or len(entries) != 21:
+        raise ValueError(f"Expected 21 terminated soundtrack entries, got {len(entries)}")
+    return entries
+
+
+def validate_music(output, entries):
+    # Match Audio::ReadTrack's on-device structural checks before presenting
+    # Assets ready. This examines headers and block metadata only, never
+    # decodes the soundtrack or creates audio.
+    for name, (_, loop, total, rate) in entries.items():
+        path = output / Path(name).with_suffix(".ndsp").name
+        if not path.is_file():
+            raise ValueError(f"Missing encoded soundtrack entry: {name}")
+        with path.open("rb") as track:
+            header = track.read(NDSP_HEADER.size)
+            if len(header) != NDSP_HEADER.size:
+                raise ValueError(f"Truncated NDSP header: {name}")
+            magic, version, track_rate, channels, count, loop_block, loop_end = NDSP_HEADER.unpack(header)
+            if (magic, version, track_rate, channels, loop_end) != (0x5053444e, 1, rate, 2, total // STEREO_PCM_FRAME_BYTES) or not 1 <= count <= 10000 or loop_block >= count:
+                raise ValueError(f"Unexpected NDSP track header: {name}")
+            if len(track.read(NDSP_COEFFICIENT_BYTES)) != NDSP_COEFFICIENT_BYTES:
+                raise ValueError(f"Truncated NDSP coefficients: {name}")
+            offset, frame = NDSP_HEADER.size + NDSP_COEFFICIENT_BYTES + count * NDSP_BLOCK_RECORD_BYTES, 0
+            for i in range(count):
+                block = track.read(NDSP_BLOCK_RECORD_BYTES)
+                if len(block) != NDSP_BLOCK_RECORD_BYTES:
+                    raise ValueError(f"Truncated NDSP block table: {name}")
+                frames, size, position = struct.unpack_from("<3I", block)
+                if not 1 <= frames <= BLOCK or size != (frames + DSP_SAMPLES_PER_FRAME - 1) // DSP_SAMPLES_PER_FRAME * DSP_BYTES_PER_FRAME or position != offset or (i == loop_block and frame != loop // STEREO_PCM_FRAME_BYTES):
+                    raise ValueError(f"Invalid NDSP block {i}: {name}")
+                offset += size * 2
+                frame += frames
+            if frame != loop_end or path.stat().st_size != offset:
+                raise ValueError(f"Incorrect NDSP track extent: {name}")
+
+
 def soundtrack(directory, fmt_path, prepare_music, work, output):
     wav_dir, loop_dir = work / "waves", work / "loops"
     wav_dir.mkdir(exist_ok=True)
     loop_dir.mkdir(exist_ok=True)
-    descriptions = fmt_path.read_bytes()
-    limit = (directory / "thbgm.dat").stat().st_size
-    names = set()
+    entries = soundtrack_entries(directory, fmt_path)
     with (directory / "thbgm.dat").open("rb") as bgm:
-        for n in range(0, len(descriptions), 52):
-            if not descriptions[n]:
-                break
-            name, start, _, loop, total, tag, channels, rate, _, align, bits, _ = FMT.unpack_from(descriptions, n)
-            name = name.split(b"\0", 1)[0].decode("ascii")
-            if not re.fullmatch(r"th08_\d\d[a-z]?\.wav", name) or name in names:
-                raise ValueError(f"Invalid soundtrack name: {name}")
-            if (tag, channels, align, bits) != (1, 2, 4, 16) or not 8000 <= rate <= 48000:
-                raise ValueError(f"Unsupported soundtrack format: {name}")
-            if not 0 <= loop < total or start < 16 or start+total > limit or any(x%4 for x in (start, loop, total)):
-                raise ValueError(f"Invalid sample bounds for {name}")
+        for name, (start, loop, total, rate) in entries.items():
             bgm.seek(start)
             with wave.open(str(wav_dir / name), "wb") as out:
                 out.setparams((2, 2, rate, total//4, "NONE", "not compressed"))
@@ -197,14 +275,9 @@ def soundtrack(directory, fmt_path, prepare_music, work, output):
                     out.writeframesraw(chunk)
                     remaining -= len(chunk)
             (loop_dir / (Path(name).stem + ".pos")).write_bytes(struct.pack("<II", loop//4, total//4))
-            names.add(name)
-    if len(names) != 21:
-        raise ValueError(f"Expected 21 tracks, got {len(names)}")
     output.mkdir(exist_ok=True)
     subprocess.run([str(prepare_music), str(wav_dir), str(loop_dir), str(output)], check=True, creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0)
-    for name in names:
-        if not (output / Path(name).with_suffix(".ndsp").name).is_file():
-            raise ValueError(f"Missing encoded soundtrack entry: {name}")
+    validate_music(output, entries)
 
 
 def convert(directory, target, thdat, prepare_music, work, audio_only=False, prepared_audio=None):
@@ -220,29 +293,36 @@ def convert(directory, target, thdat, prepare_music, work, audio_only=False, pre
         raise FileExistsError(f"Output already exists: {target}. Choose a fresh folder.")
     partial = target.with_name(target.name + ".partial")
     partial.mkdir()
-    textures = partial / "textures"
-    textures.mkdir()
-    for path in sorted(raw.iterdir()):
-        name = path.name.lower()
-        if not path.is_file() or not FILE_NAME.fullmatch(name):
-            raise ValueError(f"Unexpected archive entry: {path.name}")
-        extension = path.suffix.lower()
-        if extension == ".anm":
-            animation(path, partial, textures)
-        elif extension in (".png", ".jpg"):
-            image(path, partial)
-        elif extension == ".wav":
-            sound(path, partial)
-        elif extension in DATA:
-            shutil.copyfile(path, partial / name)
-    if prepared_audio:
-        shutil.copytree(prepared_audio, partial / "music")
-    else:
-        soundtrack(directory, raw / "thbgm.fmt", prepare_music, work, partial / "music")
-    with (directory / "thbgm.dat").open("rb") as bgm:
-        (partial / "soundtrack-header.bin").write_bytes(bgm.read(16))
-    (partial / "asset-version.txt").write_bytes((VERSION + "\n").encode("ascii"))
-    partial.rename(target)
+    try:
+        textures = partial / "textures"
+        textures.mkdir()
+        for path in sorted(raw.iterdir()):
+            name = path.name.lower()
+            if not path.is_file() or not FILE_NAME.fullmatch(name):
+                raise ValueError(f"Unexpected archive entry: {path.name}")
+            extension = path.suffix.lower()
+            if extension == ".anm":
+                animation(path, partial, textures)
+            elif extension in (".png", ".jpg"):
+                image(path, partial)
+            elif extension == ".wav":
+                sound(path, partial)
+            elif extension in DATA:
+                shutil.copyfile(path, partial / name)
+        if prepared_audio:
+            entries = soundtrack_entries(directory, raw / "thbgm.fmt")
+            validate_music(prepared_audio, entries)
+            shutil.copytree(prepared_audio, partial / "music")
+            validate_music(partial / "music", entries)
+        else:
+            soundtrack(directory, raw / "thbgm.fmt", prepare_music, work, partial / "music")
+        with (directory / "thbgm.dat").open("rb") as bgm:
+            (partial / "soundtrack-header.bin").write_bytes(bgm.read(16))
+        (partial / "asset-version.txt").write_bytes((VERSION + "\n").encode("ascii"))
+        partial.rename(target)
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
     print(f"Assets ready: {target}")
 
 

@@ -8,20 +8,40 @@ import subprocess
 import tempfile
 import wave
 
+def verify_standard_build(build):
+    cache = build / "CMakeCache.txt"
+    required = {"TH08_PERF_TEST", "TH08_MENU_AUDIT"}
+    flags = {}
+    if not cache.is_file():
+        raise ValueError("CMakeCache.txt is required to verify a standard TH08 build.")
+    for line in cache.read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        name, colon, kind = key.partition(":")
+        if name not in required:
+            continue
+        if not separator or not colon or kind != "BOOL" or name in flags:
+            raise ValueError(f"Invalid CMake build option: {name}")
+        flags[name] = value
+    if set(flags) != required or any(flags[name] != "OFF" for name in required):
+        raise ValueError("Package only a standard build with TH08_PERF_TEST=OFF and TH08_MENU_AUDIT=OFF.")
+
+
 parser = argparse.ArgumentParser()
 parser.add_argument('build', type=Path)
 parser.add_argument('--makerom', default='makerom')
+parser.add_argument('--banner-audio', type=Path, help='Stereo WAV for the HOME Menu')
 parser.add_argument('--bannertool', default='bannertool')
 config = json.loads((Path(__file__).resolve().parents[1] / "updates.json").read_text())
 parser.add_argument('--version', default=config["version"], choices=[config["version"]])
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[1]
 build = args.build.resolve()
+verify_standard_build(build)
 title_id = int(config["title"], 0)
 major, minor, patch = map(int, args.version.split('.'))
 version = major << 10 | minor << 4 | patch
 with tempfile.TemporaryDirectory(prefix='th08-banner-') as temporary:
-    audio = None
+    audio = args.banner_audio
     if audio is None:
         # Allow asset-free builds without a private soundtrack.
         audio = Path(temporary)/'silence.wav'
@@ -33,7 +53,16 @@ with tempfile.TemporaryDirectory(prefix='th08-banner-') as temporary:
             raise ValueError('Expected up to three seconds of stereo PCM16 banner audio.')
     subprocess.run([args.bannertool, 'makebanner', '-i', str(root/'packaging/banner.png'),
                     '-a', str(audio), '-o', str(build/'th08.bnr')], check=True)
-subprocess.run([args.makerom, '-f', 'cia', '-o', str(build/'th08.cia'), '-rsf', str(root/'packaging/th08.rsf'),
+converter = build/'converter'
+spec = root/'packaging/th08.rsf'
+if (converter/'converter.bin').is_file():
+    if set(converter.iterdir()) != {converter/'converter.bin'}:
+        raise ValueError('Only converter.bin may be included in the converter RomFS')
+    # makerom builds the CIA's IVFC hash levels from the directory.
+    settings = spec.read_text(encoding='utf8')
+    spec = build/'converter.rsf'
+    spec.write_text(settings + '\nRomFs:\n  RootPath: "' + converter.as_posix() + '"\n', encoding='utf8')
+subprocess.run([args.makerom, '-f', 'cia', '-o', str(build/'th08.cia'), '-rsf', str(spec),
                 '-target', 't', '-elf', str(build/'th08.elf'), '-icon', str(build/'th08.smdh'),
                 '-banner', str(build/'th08.bnr'), '-ver', str(version)], check=True)
 with (build/'th08.cia').open('rb') as cia:

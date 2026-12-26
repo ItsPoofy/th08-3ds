@@ -5,7 +5,7 @@
 #include <cstdio>
 #include <map>
 #include <touhou_ctr/FrameLifecycle.hpp>
-#include <touhou_ctr/FogTable.hpp>
+#include <touhou_ctr/LinearEyeFog.hpp>
 #include <touhou_ctr/SurfaceBlit.hpp>
 #include <touhou_ctr/OffscreenSurface.hpp>
 #include <touhou_ctr/ScreenBatch.hpp>
@@ -18,6 +18,7 @@ public:
     Render();
     ~Render();
     bool Initialize();
+    bool ReleaseIdleTexture();
     bool Begin();
     void Clear();
     void Present();
@@ -69,12 +70,14 @@ private:
         unsigned height = 0;
         bool prepared = false;
         unsigned uses = 0;
+        unsigned idleFrames = 0;
     };
 
     Texture *GetTexture(th08::u32 handle, bool optional = false);
     void WarmTexture(th08::u32 handle);
+    bool FlushBeforeSplit();
     void ApplyState(Texture *texture, bool world);
-    void Submit(GPU_Primitive_t type, const Vertex *vertices, unsigned count);
+    void Submit(GPU_Primitive_t type, const Vertex *vertices, unsigned count, bool stage = false);
 
     TouhouCtr::SpritePipeline<Vertex> sprites;
     TouhouCtr::FrameLifecycle frames;
@@ -91,7 +94,8 @@ private:
 #endif
     std::map<th08::u32, Texture> uploaded;
     std::map<th08::u32, std::unique_ptr<TouhouCtr::OffscreenSurface>> captures;
-    TouhouCtr::FogTables fogTables;
+    TouhouCtr::LinearEyeFog eyeFog;
+    C3D_FVec eyeZ{};
     th08::u32 boundTexture = 0;
     bool textureBound = false;
     unsigned drawCalls = 0, uploads = 0, residentBytes = 0;

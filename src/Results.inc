@@ -73,15 +73,14 @@ void FinalStats() {
   const auto &n = app->session.numbers;
   Tile(Art::finalStats, 34, 42.5f, .75f);
   char values[8][32];
-  std::snprintf(values[0], 32, "%u",
-                unsigned(n.display_score) * 10 +
-                    std::clamp(int(n.retries), 0, 9));
+  std::snprintf(values[0], 32, "%llu",
+                ScoreDisplay::Value(n.display_score, n.retries));
   std::snprintf(values[1], 32, "%s",
                 difficulties[std::clamp(ctx.difficulty, 0, 4)]);
   const float total = ctx.difficulty < 4 ? 195559.f : 80000.f;
-  const float completion =
-      ctx.flags & 16 ? 1.f : std::min(.99f, ctx.total_game_frames / total);
-  std::snprintf(values[2], 32, "%.2f%%", 100.0 * completion);
+  const float ratio = (th08::Extended::from_int(ctx.total_game_frames) / th08::number(total)).to_float();
+  const float completion = ScoreDisplay::Completion(ratio, bool(ctx.flags & 16));
+  std::snprintf(values[2], 32, "%.2f%%", (th08::number(completion) * th08::number(100)).to_double());
   std::snprintf(values[3], 32, "%d", int(n.retries));
   std::snprintf(values[4], 32, "%d", int(n.deaths));
   std::snprintf(values[5], 32, "%d", int(n.bombs_used));
@@ -141,9 +140,8 @@ void SaveSlots(bool naming, bool overview) {
                               : record.shot_type],
           10, color, 68);
     std::snprintf(
-        value, sizeof value, "%u",
-        unsigned(editing ? app->session.numbers.score : record.spell_score) *
-            10);
+        value, sizeof value, "%llu",
+        ScoreDisplay::Value(editing ? app->session.numbers.score : record.spell_score));
     Label(282, y, value, 10, color, 94);
   }
 }

@@ -6,6 +6,9 @@ Touhou 8 for the 3DS is a port of **Touhou Eiyashou ~ Imperishable Night** for O
 
 ## Features
 
+- Adjust stage depth with the 3D slider.
+- Turn on **Catch Up** to recover lost time when frames run late.
+- Choose whether to apply fixes for original gameplay bugs.
 - Start Custom Practice at a stage section, boss attack, spell card or specific frame.
 - Play in the original 4:3 layout or use a layout with a larger playfield on the top screen.
 - Show lives and bombs in the sidebar, above the Human/Youkai gauge or in both places.
@@ -19,12 +22,24 @@ See [new features and settings](docs/features.md).
 
 - A homebrew-enabled 3DS or 2DS.
 - The original Japanese **Imperishable Night 1.00d** with unmodified `th08.dat` and `thbgm.dat` files.
-- A Windows PC to run the asset converter.
-- DSP firmware dumped on your console for audio. See [3DS Hacks Guide](https://3ds.hacks.guide/finalizing-setup.html).
 
 ## Installation
 
-1. Run `TH08-Asset-Converter.exe` on your PC and select the folder containing `th08.dat` and `thbgm.dat`.
+### Drag and drop (CIA)
+
+Install `th08.cia` from the [latest release](https://github.com/ItsPoofy/th08-3ds/releases/latest) or scan the release QR code with FBI. Conversion on the 3DS may take much longer than [conversion on Windows](#convert-on-windows). Keep the console connected to power.
+
+Drag the original files into an empty `/3ds/th08/assets/` folder on the SD card. Copy `th08.dat` and `thbgm.dat` directly into that folder.
+
+Launch the game and press **A** to convert.
+
+After verification, the game moves the original files to `/3ds/th08/backup/`. Press **A** to keep them or **X** twice to delete them. Keep a copy on your PC.
+
+[OpenDSP](https://github.com/Cellenseres/OpenDSP) supplies the audio firmware.
+
+### Convert on Windows
+
+1. Download `TH08-Asset-Converter.exe` and either `th08.cia` or `th08.3dsx` from the [latest release](https://github.com/ItsPoofy/th08-3ds/releases/latest). Run the converter on your PC and select the folder containing `th08.dat` and `thbgm.dat`.
 2. Choose a writable output folder and wait for **Assets ready**.
 3. Copy the generated `assets` folder to `/3ds/th08/assets/` on your SD card. You can also transfer files wirelessly with [FTPD](https://github.com/mtheall/ftpd).
 
