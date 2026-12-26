@@ -1,20 +1,12 @@
 # New features and settings
 
-## Stereoscopic 3D
+## 3D stereoscopic mode
 
-On a 3DS, move the 3D slider up to add depth to stage backgrounds. Bullets and the HUD stay at screen level. Lower the slider all the way to play in 2D.
+Use the 3D slider to adjust stage depth. Bullets and the HUD stay at screen level.
 
 ## Custom Practice
 
 Choose **Practice Start > Custom Practice**, then select a difficulty and team. Choose a stage and starting point. **Starting values** lets you set lives, bombs, power, rank and the Human/Youkai gauge. Turn **Dialogue** on to include conversations.
-
-## Gameplay
-
-**Catch Up** runs extra simulation steps when a frame takes too long. Leave it off if you prefer the game to slow down during busy scenes.
-
-**Option > Gameplay > Gameplay Bug Fixes** enables the original-game fixes that change gameplay, including item drops, boss contact during dialogue and Spell Practice hitboxes. It defaults to On.
-
-Replays store the setting used for the run. Original PC and older recordings use the original behavior. Fixed-mode recordings require this port.
 
 ## Display
 
@@ -29,10 +21,29 @@ In Top mode, **Quick Info** controls where lives and bombs appear.
 | Both | In both places |
 | None | Bottom screen only |
 
-## Controls
+## Catch Up
 
-Use **Option > Controls > Key Config** to change the buttons for shooting, bombing, focusing, pausing and skipping dialogue. **Toggle Fire** and **Toggle Focus** let you press the button again to stop.
+Under **Option > Gameplay**, enable **Catch Up** to run extra simulation steps when frames run late. Leave it off if you prefer the game to slow down during busy scenes.
 
-## Language
+## Gameplay Bug Fixes
 
-Choose **English** or **Japanese** under **Option > Content > Language**.
+**Option > Gameplay > Gameplay Bug Fixes** defaults to **On**. Set it to **Off** before starting a run to use the original gameplay rules.
+
+Replays recorded with fixes enabled can desync on PC. The 3DS port reads the setting from each recording and automatically turns the fixes off for original PC replays and older recordings without the setting. Playback leaves your saved preference unchanged.
+
+- In Stage 4A and 4B, the retreating boss drops any remaining point and power items, up to ten point items and five power items.
+- When the item limit is reached, a 1-Up such as Tewi's can replace a cancellation star or time orb.
+- In Final B, the last fairy's familiars still drop small point items if Eirin appears on the same frame.
+- Touching a boss during dialogue no longer costs a life.
+- Spell Practice uses the full game's boss hitboxes for Last Spells (24 × 24) and Hourai Doll (48 × 80).
+
+### Other corrections
+
+These corrections apply independently of the gameplay setting.
+
+- Alice's laser tint follows the current Youkai bonus.
+- The retry menu takes priority if the pause menu opens on the same frame.
+- Stage 4A practice shows Reimu's name. Spell Practice shows a single boss health bar.
+- Eirin uses her own spell background in Final B.
+- The FPS counter counts displayed frames even when imported PC settings specify frame skipping.
+- A new run checks that the selected number of starting lives is unlocked.

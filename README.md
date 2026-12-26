@@ -6,17 +6,17 @@ Touhou 8 for the 3DS is a port of **Touhou Eiyashou ~ Imperishable Night** for O
 
 ## Features
 
-- Adjust stage depth with the 3D slider.
-- Turn on **Catch Up** to recover lost time when frames run late.
-- Choose whether to apply fixes for original gameplay bugs.
-- Start Custom Practice at a stage section, boss attack, spell card or specific frame.
-- Play in the original 4:3 layout or use a layout with a larger playfield on the top screen.
-- Show lives and bombs in the sidebar, above the Human/Youkai gauge or in both places.
-- Remap controls and set shooting and focus to toggle on a button press.
-- Show circular boss health bars, rank and frame rate.
-- Play in Japanese or English, including dialogue, spell names and Music Room commentary.
+- Custom Practice
+- 3D stereoscopic mode
+- Enlarged playfield layout
+- Sidebar and playfield lives and bombs
+- Circular boss health bars
+- English dialogue, spell names and Music Room commentary
 
-See [new features and settings](docs/features.md).
+[New features and settings](docs/features.md)
+
+> [!IMPORTANT]
+> Fixes for bugs in the original game can cause replays recorded on the 3DS to desync on PC. Turn **Gameplay Bug Fixes** off before recording for PC. The port automatically disables these fixes when playing original PC replays. See [New features](docs/features.md#gameplay-bug-fixes) for the full list.
 
 ## Requirements
 
@@ -27,17 +27,17 @@ See [new features and settings](docs/features.md).
 
 ### Drag and drop (CIA)
 
-Install `th08.cia` from the [latest release](https://github.com/ItsPoofy/th08-3ds/releases/latest) or scan the release QR code with FBI. Conversion on the 3DS may take much longer than [conversion on Windows](#convert-on-windows). Keep the console connected to power.
+Install `th08.cia` from the [latest release](https://github.com/ItsPoofy/th08-3ds/releases/latest) or scan the release QR code with FBI. The CIA can convert the files without a PC. This may take much longer than [conversion on Windows](#convert-on-windows-optional).
 
 Drag the original files into an empty `/3ds/th08/assets/` folder on the SD card. Copy `th08.dat` and `thbgm.dat` directly into that folder.
 
 Launch the game and press **A** to convert.
 
-After verification, the game moves the original files to `/3ds/th08/backup/`. Press **A** to keep them or **X** twice to delete them. Keep a copy on your PC.
+After verification, the game moves the original files to `/3ds/th08/backup/`. Press **A** to keep them or **X** twice to delete them.
 
 [OpenDSP](https://github.com/Cellenseres/OpenDSP) supplies the audio firmware.
 
-### Convert on Windows
+### Convert on Windows (optional)
 
 1. Download `TH08-Asset-Converter.exe` and either `th08.cia` or `th08.3dsx` from the [latest release](https://github.com/ItsPoofy/th08-3ds/releases/latest). Run the converter on your PC and select the folder containing `th08.dat` and `thbgm.dat`.
 2. Choose a writable output folder and wait for **Assets ready**.
